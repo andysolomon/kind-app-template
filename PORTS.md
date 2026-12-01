@@ -1,7 +1,10 @@
 # Ports
 
 One host port, one node port, and one registry port per app. Two kind clusters
-cannot share a registry port or a host port.
+cannot share a registry port or a host port. Those ports are for stage `live`,
+which creates a cluster per app. Stage `prod` reuses one kind cluster and does
+not bind a host port or a local registry port. Node ports are still cluster-wide
+on that shared cluster, so keep them unique.
 
 | App | Host | NodePort | Registry | Tailscale HTTPS |
 | --- | --- | --- | --- | --- |

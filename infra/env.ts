@@ -6,7 +6,8 @@ import { resolve } from 'node:path'
  *
  * Commands run with cwd `infra/`. The repo-root `.env` wins over `infra/.env`,
  * and anything already exported in the shell wins over both. The `prod` stage
- * does not call this: hosted secrets belong in External Secrets, not a laptop file.
+ * does not call this. It reads the process environment only, so a shared
+ * cluster is not configured from this file.
  */
 export function loadLocalEnv(cwd = process.cwd()): void {
   const shellKeys = new Set(Object.keys(process.env))

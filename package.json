@@ -16,6 +16,8 @@
     "infra:plan": "pnpm --filter ./infra run plan",
     "infra:up": "pnpm --filter ./infra run up && ./scripts/public-url.sh",
     "infra:down": "pnpm --filter ./infra run down",
+    "infra:prod": "pnpm --filter ./infra run prod",
+    "infra:prod:down": "pnpm --filter ./infra run prod:down",
     "url": "./scripts/public-url.sh",
     "smoke": "./scripts/smoke.sh",
     "init:app": "node scripts/init-app.mjs"

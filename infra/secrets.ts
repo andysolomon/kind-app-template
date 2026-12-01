@@ -1,10 +1,10 @@
 import * as Kubernetes from '@alchemy.run/kubernetes'
-import type { LocalCluster } from '@alchemy.run/kubernetes'
 import * as Config from 'effect/Config'
 import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Redacted from 'effect/Redacted'
 import type { AppConfig } from './app.config.ts'
+import type { AppCluster } from './cluster.ts'
 
 export interface ResolvedSecrets {
   /** Set only when at least one configured key was present. */
@@ -23,7 +23,7 @@ export interface ResolvedSecrets {
  * is not mounted into the app.
  */
 export const provideSecrets = (
-  cluster: LocalCluster,
+  cluster: AppCluster,
   namespace: string,
   config: AppConfig,
 ) =>

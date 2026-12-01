@@ -1,7 +1,7 @@
 import * as Kubernetes from '@alchemy.run/kubernetes'
-import type { LocalCluster } from '@alchemy.run/kubernetes'
 import * as Effect from 'effect/Effect'
 import type { AppConfig } from './app.config.ts'
+import type { AppCluster } from './cluster.ts'
 import type { ResolvedSecrets } from './secrets.ts'
 import type { Workload } from './workload.ts'
 
@@ -17,7 +17,7 @@ const TUNNEL_UID = 65532
  * from the tunnel Secret for a hostname you own.
  */
 export const provideExposure = (
-  cluster: LocalCluster,
+  cluster: AppCluster,
   namespace: string,
   config: AppConfig,
   workload: Workload,
