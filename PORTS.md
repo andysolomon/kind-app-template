@@ -9,6 +9,7 @@ cannot share a registry port or a host port.
 | high-school-outlook | 4180 | 30180 |  | 8470 |
 | roll-call | 4190 | 30190 | 5011 |  |
 | kind-app (this template) | 4200 | 30200 | 5020 | 8443 |
+| miniplan | 4210 | 30210 | 5030 |  |
 | T3 Code |  |  |  | 443 reserved |
 
 `nodePort = hostPort + 26000`. Node ports have to sit between 30000 and 32767,
