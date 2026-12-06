@@ -1,16 +1,19 @@
 /**
- * One app, one kind cluster:
+ * One app. Stage `live` is its own kind cluster. Stage `prod` joins one
+ * shared kind cluster (context `kind-prod` by default) and does not create
+ * another node.
  *
- *   kind cluster (+ local image registry, loopback NodePort)
- *     └─ namespace
- *          ├─ image Deployment (scaled to zero; builds and pushes the image)
- *          ├─ serving Deployment / Service
- *          └─ optional cloudflared tunnel
+ *   namespace
+ *     ├─ image Deployment (scaled to zero; builds and pushes the image)
+ *     ├─ serving Deployment / Service
+ *     └─ optional cloudflared tunnel
  *
- *   pnpm infra:up      create or update everything
- *   pnpm infra:plan    show what would change
- *   pnpm infra:down    tear it all down, cluster included
- *   pnpm url           print the local address, and the quick-tunnel address
+ *   pnpm infra:up        create or update the per-app cluster
+ *   pnpm infra:plan      show what would change on that cluster
+ *   pnpm infra:down      tear that cluster down
+ *   pnpm infra:prod      deploy into the shared kind cluster
+ *   pnpm infra:prod:down remove this app from that cluster
+ *   pnpm url             print the local address, and the quick-tunnel address
  *
  * Change the app in app.config.ts. The modules next to this file are the
  * pieces: cluster, secrets, workload, exposure.
@@ -19,7 +22,7 @@ import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Alchemy from 'alchemy'
 import * as Effect from 'effect/Effect'
 import { appConfig } from './app.config.ts'
-import { provideCluster } from './cluster.ts'
+import { kubeContextName, provideCluster } from './cluster.ts'
 import { loadLocalEnv, stageFromArgv } from './env.ts'
 import { provideExposure } from './exposure.ts'
 import { provideSecrets } from './secrets.ts'
@@ -35,6 +38,7 @@ export default Alchemy.Stack(
     secrets: ({ stage }) => (stage === 'prod' ? [] : [Alchemy.Secrets.DotEnv()]),
   },
   Effect.gen(function* () {
+    const stage = yield* Alchemy.Stage
     const cluster = yield* provideCluster(appConfig)
     yield* Kubernetes.Manifest('Namespace', {
       cluster,
@@ -50,9 +54,11 @@ export default Alchemy.Stack(
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
 
     return {
-      local: `http://127.0.0.1:${appConfig.hostPort}`,
+      // The loopback host port is an extraPortMapping on the per-app live
+      // cluster. The shared prod cluster is not given that mapping.
+      ...(stage === 'prod' ? {} : { local: `http://127.0.0.1:${appConfig.hostPort}` }),
       publish: appConfig.publish,
-      kubeContext: cluster.context,
+      kubeContext: kubeContextName(cluster),
       namespace: appConfig.name,
       image: workload.imageUri,
     }

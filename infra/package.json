@@ -7,8 +7,10 @@
     "plan": "../scripts/with-docker.sh alchemy plan --stage live",
     "up": "../scripts/with-docker.sh alchemy deploy --stage live --yes",
     "down": "../scripts/with-docker.sh alchemy destroy --stage live --yes",
+    "prod": "../scripts/with-docker.sh alchemy deploy --stage prod",
+    "prod:down": "../scripts/with-docker.sh alchemy destroy --stage prod",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test env.test.ts"
+    "test": "node --test env.test.ts prod-cluster.test.ts"
   },
   "devDependencies": {
     "@alchemy.run/kubernetes": "2.0.0-beta.87",

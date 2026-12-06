@@ -1,8 +1,10 @@
 # kind-app
 
-A local Kubernetes app: one [kind](https://kind.sigs.k8s.io/) cluster, described
-only in Alchemy, and a small Node server you can replace. The cluster binds
-its port to loopback. A Cloudflare tunnel or Tailscale is optional.
+A local Kubernetes app, described only in Alchemy, and a small Node server you
+can replace. Stage `live` is one [kind](https://kind.sigs.k8s.io/) cluster for
+this app, with its port bound to loopback. Stage `prod` does not create a
+cluster: it deploys into one shared kind cluster. A Cloudflare tunnel or
+Tailscale is optional.
 
 ```
 apps/server     Node HTTP server. /healthz, /readyz, and a status page.
@@ -42,13 +44,18 @@ pnpm build && pnpm start
 
 pnpm infra:plan   # what would change
 pnpm infra:up     # create or update the cluster, then print the address
-pnpm infra:down   # delete the cluster too
+pnpm infra:down   # delete the per-app live cluster too
+pnpm infra:prod   # deploy into the shared kind cluster (does not create one)
 pnpm url          # print the address again
 pnpm smoke        # /healthz, /readyz, and /
 pnpm smoke -- https://the-tunnel.example
 ```
 
 After `infra:up` the process is at http://127.0.0.1:4200 (node port 30200, registry 5020).
+
+`infra:up` creates a kind cluster for this app alone. On a machine that already
+runs other kind clusters, that is another node container. Prefer the shared
+cluster below over one cluster per app.
 
 ```sh
 kubectl --context kind-kind-app -n kind-app get pods
@@ -59,7 +66,7 @@ State lives in `infra/.alchemy/`, which is gitignored.
 
 ## Publish
 
-Set `publish` in `infra/app.config.ts`. Loopback stays on in every mode.
+Set `publish` in `infra/app.config.ts`. On stage `live`, loopback stays on in every mode.
 
 | Mode | What you get |
 | --- | --- |
@@ -93,17 +100,18 @@ token, the stack creates no Secret.
 mounted into cloudflared, not into the app. Do not also list it in
 `secretKeys` unless the app itself needs the token.
 
-The `prod` stage does not load `.env`. See below.
+The `prod` stage does not load `.env`. Export `CLOUDFLARE_TUNNEL_TOKEN` in the
+shell when `publish` is `named`. See below.
 
 ## What the stack creates
 
 | Resource | Role |
 | --- | --- |
-| `Cluster` | kind cluster `<name>`, registry on `localhost:<registryPort>`, host port bound to `127.0.0.1` |
+| `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, host port bound to `127.0.0.1`. Stage `prod` does not create this. |
 | `Namespace` | The app name |
-| `Image` | Builds `Dockerfile` and pushes it to the kind registry. Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
+| `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
-| `Service` / `NodePort` | ClusterIP for the tunnel, and node port mapped to loopback |
+| `Service` / `NodePort` | ClusterIP for the tunnel, and a NodePort. On `live`, kind maps that node port to loopback. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
 
 `replicas: 1` and `strategy: "Recreate"` are the single-writer default: the old
@@ -114,11 +122,70 @@ The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
 editing the stack does not rebuild the image.
 
-## Hosted cluster, later
+## Shared prod cluster
 
-`infra/cluster.ts` dies on `--stage prod` with the swap written next to the
-check. Replace `Kubernetes.LocalCluster` with `Kubernetes.KubeConfig` (a
-context kubectl can already use, plus a registry the nodes can pull). Set
-`publish` to `named`. Stop shipping secret values from the laptop: mount them
-with External Secrets from AWS Parameter Store or Secrets Manager. That stage
-is not implemented, and this repo has no Terraform, Helm, or Argo CD.
+Stage `prod` deploys this app into its own namespace on one long-lived kind
+cluster. It uses `Kubernetes.KubeConfig`, which only describes a context
+kubectl can already use. It does not call `Kubernetes.LocalCluster`, so it
+does not create a node. `pnpm infra:down` is still the per-app `live` cluster. `pnpm infra:prod:down`
+runs `alchemy destroy --stage prod` and deletes this app's objects only. The
+connection is not a resource, so that destroy leaves the shared kind cluster
+in place.
+
+Create that cluster once. kind's default is a single control-plane node, and
+`kind create cluster --name prod` writes kube context `kind-prod` (kind names
+contexts `kind-<name>`; the quick start shows `kind-kind` and `kind-kind-2`):
+
+```sh
+kind create cluster --name prod
+kubectl cluster-info --context kind-prod
+```
+
+`infra/kind-prod.yaml` is the same one-node cluster plus a kubelet
+`evictionHard` of `memory.available: "500Mi"` and `nodefs.available: "1Gi"`
+(the signals from Kubernetes' node-pressure eviction docs, applied with kind's
+`kubeadmConfigPatches`). kind's sample config sets `nodefs.available: "0%"`,
+which turns disk eviction off; this file does not.
+
+```sh
+kind create cluster --config infra/kind-prod.yaml
+```
+
+The CLI `--name` flag overrides a name in the file. With the name in the file,
+`--config` alone is enough.
+
+Each app on this cluster needs its own `name` in `infra/app.config.ts` (that
+becomes the namespace). Node ports are cluster-wide, so keep the `PORTS.md`
+values unique. Container memory requests and limits are what stop an app from
+growing without a bound: this template requests 64Mi and limits the app
+container to 256Mi, and the tunnel container to 128Mi. Leave those limits on.
+
+The loopback address from `pnpm infra:up` exists only on the per-app `live`
+cluster, which maps the node port onto `127.0.0.1`. The shared cluster is not
+created with those `extraPortMappings`. For a public HTTPS name, set `publish`
+to `named` and export `CLOUDFLARE_TUNNEL_TOKEN` before deploy. The tunnel pod
+dials out; it does not need a host port. `kubectl` uses `--context kind-prod`.
+
+Images are built on the machine that runs the deploy and pushed to
+`PROD_REGISTRY` (default `ghcr.io/andysolomon`), not to the per-app kind
+registry. Alchemy uses the local Docker credential when the connection has no
+username or password, so `docker login ghcr.io` first. A public package needs
+nothing else on the node. A private package needs an image pull secret the
+node can use.
+
+`pnpm infra:prod` runs `alchemy deploy --stage prod` from `infra/`. A shell
+without a TTY needs `--yes` on that command or the plan is not applied.
+Prod does not read the repo `.env`. Export any of these to override the
+default; an empty value is an error.
+
+| Variable | Default | Role |
+| --- | --- | --- |
+| `PROD_KIND_CLUSTER` | `prod` | kind `--name`. Not a kube context. |
+| `PROD_KUBE_CONTEXT` | `kind-<PROD_KIND_CLUSTER>` | Must be exactly that context. `kind-readaloud`, `kind-miniplan`, and any other name are refused, even if they exist and even if they are the current kubectl context. |
+| `PROD_REGISTRY` | `ghcr.io/andysolomon` | Registry host and namespace Alchemy pushes to. Not a URL. |
+| `PROD_ARCHITECTURE` | `amd64` | Image build target (`amd64` or `arm64`). |
+
+The context has to be in the kubeconfig Alchemy will read: the first path in
+`$KUBECONFIG`, or `~/.kube/config` when that variable is unset. A missing file
+or a missing context fails the deploy. Prod does not fall back to another
+context and does not create the cluster.

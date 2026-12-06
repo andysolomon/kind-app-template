@@ -1,7 +1,7 @@
 import * as Kubernetes from '@alchemy.run/kubernetes'
-import type { LocalCluster } from '@alchemy.run/kubernetes'
 import * as Effect from 'effect/Effect'
 import type { AppConfig } from './app.config.ts'
+import type { AppCluster } from './cluster.ts'
 import type { ResolvedSecrets } from './secrets.ts'
 
 const APP_UID = 1000
@@ -16,8 +16,9 @@ export interface Workload {
 /**
  * Two objects, on purpose.
  *
- * `Kubernetes.Deployment` builds the Dockerfile and pushes it to the kind
- * registry, tagged by a hash of the build context. Its pod template cannot
+ * `Kubernetes.Deployment` builds the Dockerfile and pushes it to the
+ * cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`),
+ * tagged by a hash of the build context. Its pod template cannot
  * express probes, a container securityContext, or a rollout strategy: arrays
  * in `podTemplate` replace the generated container, and `strategy` is not a
  * prop. That Deployment is scaled to zero. It publishes the image and does
@@ -26,7 +27,7 @@ export interface Workload {
  * The serving Deployment is a manifest, so those fields stay explicit.
  */
 export const provideWorkload = (
-  cluster: LocalCluster,
+  cluster: AppCluster,
   namespace: string,
   config: AppConfig,
   secrets: ResolvedSecrets,

@@ -1,38 +1,39 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Alchemy from 'alchemy'
 import * as Effect from 'effect/Effect'
 import type { AppConfig } from './app.config.ts'
-
-const PROD_SEAM = [
-  "stage 'prod' is a seam, not a cluster.",
-  'Replace Kubernetes.LocalCluster with Kubernetes.KubeConfig (or a hosted',
-  'cluster resource), point it at a registry the nodes can pull, and set',
-  "publish to 'named'.",
-  'Stop reading secret values on this machine: mount them with External',
-  'Secrets from AWS Parameter Store (or Secrets Manager). Do not copy the',
-  'laptop .env into the hosted cluster.',
-].join(' ')
+import { resolveProdKubeConfig } from './prod-cluster.ts'
 
 /**
- * `live` is a kind cluster on this machine, one per app, registry included.
- * The host port is bound to loopback; the public path is the tunnel, when
- * one is configured.
+ * `live` (every stage other than `prod`) is a kind cluster on this machine,
+ * one per app, registry included. The host port is bound to loopback; the
+ * public path is the tunnel, when one is configured.
  *
- * Prod is intentionally unimplemented. The swap is:
- *
- *   return Kubernetes.KubeConfig({
- *     context: 'prod',
- *     registry: { server: 'ghcr.io/acme/kind-app' },
- *     architecture: 'arm64',
- *   })
- *
- * `KubeConfig` is not a resource. It only describes a context kubectl can
- * already use, so it is returned rather than yielded.
+ * `prod` does not create a cluster. It describes the kube context of one
+ * shared kind cluster (default `kind-prod`) and a registry that cluster can
+ * pull. Each app is still applied into its own namespace by the stack.
+ * `KubeConfig` is not a resource: it is returned, not yielded, and destroy
+ * does not delete the cluster.
  */
 export const provideCluster = (config: AppConfig) =>
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
-    if (stage === 'prod') return yield* Effect.die(new Error(PROD_SEAM))
+    if (stage === 'prod') {
+      try {
+        return Kubernetes.KubeConfig(
+          resolveProdKubeConfig(process.env, {
+            home: homedir(),
+            exists: existsSync,
+            readFile: (path) => readFileSync(path, 'utf8'),
+          }),
+        )
+      } catch (cause) {
+        const error = cause instanceof Error ? cause : new Error(String(cause))
+        return yield* Effect.die(error)
+      }
+    }
 
     return yield* Kubernetes.LocalCluster('Cluster', {
       name: config.name,
@@ -52,3 +53,16 @@ export const provideCluster = (config: AppConfig) =>
       ],
     })
   })
+
+export type AppCluster = Kubernetes.LocalCluster | Kubernetes.Connection
+
+/** Live clusters expose `context`. A KubeConfig connection stores it on `auth`. */
+export function kubeContextName(cluster: AppCluster): string | Kubernetes.LocalCluster['context'] {
+  if ('auth' in cluster) {
+    if (cluster.auth.kind === 'kubeconfig' && cluster.auth.context !== undefined && cluster.auth.context.length > 0) {
+      return cluster.auth.context
+    }
+    throw new Error('Kubernetes connection has no kube context name')
+  }
+  return cluster.context
+}
