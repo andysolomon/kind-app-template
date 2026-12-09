@@ -164,18 +164,51 @@ shell when `publish` is `named`. See below.
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
-| `PodDisruptionBudget` | Only when `replicas` is 2 or more: `minAvailable: replicas - 1` on the serving pods, so a node drain evicts one pod at a time. |
+| `HorizontalPodAutoscaler` | Only when `strategy` is `"RollingUpdate"`: CPU 50% on the serving Deployment, from `replicas` (at least 1) up to 5 or `replicas`, whichever is higher. See Autoscaling below. |
+| `PodDisruptionBudget` | Only when the replica floor is 2 or more (`replicas`, or the HPA's `minReplicas` when autoscaled): `minAvailable: floor - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
 | `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh`). One HTTP listener on port 80, and a route with no hostnames to the app Service. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
 | `Postgres` | Only when `postgres` is true: the CloudNativePG `Cluster` `postgres`. Needs the operator (see Postgres below). |
 
 `replicas: 1` and `strategy: "Recreate"` are the single-writer default: the old
-pod is gone before the new one starts. A stateless app can raise `replicas`
-and switch to `"RollingUpdate"`. At 2 or more replicas the stack also applies a
+pod is gone before the new one starts. A stateless app switches to
+`"RollingUpdate"`, which also hands the replica count to an HPA (below) with
+`replicas` as its floor. At a floor of 2 or more replicas the stack also applies a
 PodDisruptionBudget (`infra/disruption.ts`) that keeps all but one pod available
 during a drain. One replica gets none: `minAvailable: 1` on a single pod would
 block a drain forever.
+
+### Autoscaling
+
+`strategy: "RollingUpdate"` marks the app as stateless, so the stack also
+applies an `autoscaling/v2` HorizontalPodAutoscaler (`infra/autoscale.ts`)
+named after the app. It targets the serving Deployment at 50% average CPU
+utilization. `minReplicas` is `replicas` from `app.config.ts` (1 in the
+template) and `maxReplicas` is 5, or `replicas` if that is higher. `"Recreate"` gets no
+HPA: a second pod of a single-writer app is a second writer.
+
+- Utilization is a share of `resources.requests.cpu` in `app.config.ts`. The
+  stack refuses to build an HPA without that request.
+- The CPU samples come from metrics-server (see Built-in signals). Without it
+  the HPA shows `<unknown>/50%` and never scales.
+- The HPA owns the replica count, so the `App` Deployment leaves out
+  `spec.replicas`; `replicas` in `app.config.ts` becomes the HPA's floor. The
+  first deploy after switching to `"RollingUpdate"` may drop the Deployment to
+  one pod until the HPA scales it back up to that floor.
+- The PodDisruptionBudget is sized from `minReplicas`: `replicas: 3` keeps 2
+  pods available during a drain, and the template's `replicas: 1` gets none.
+  It is never sized above what the HPA may scale down to, which would block
+  every drain.
+
+Watch it scale:
+
+```sh
+kubectl --context kind-kind-app -n kind-app get hpa -w    # TARGETS cpu: 12%/50%, MINPODS 1, MAXPODS 5, REPLICAS
+```
+
+Scale-up reacts within about 15 to 30 seconds of sustained load. Scale-down
+waits out the default 5-minute stabilization window.
 
 ### Stage profiles
 
