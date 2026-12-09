@@ -3,13 +3,14 @@
 A local Kubernetes app, described only in Alchemy, and a small Node server you
 can replace. Stage `live` is one [kind](https://kind.sigs.k8s.io/) cluster for
 this app, with its port bound to loopback. Stage `prod` does not create a
-cluster: it deploys into one shared kind cluster. A Cloudflare tunnel or
+cluster: it deploys into one shared kind cluster. NGINX Gateway Fabric gives
+`live` a second loopback port for Gateway routes. A Cloudflare tunnel or
 Tailscale is optional.
 
 ```
 apps/server     Node HTTP server. /healthz, /readyz, and a status page.
 infra           Alchemy stack. Edit app.config.ts, not the modules, for a new app.
-scripts         Docker wrapper, URL, smoke, Tailscale, and init-app.
+scripts         Docker wrapper, URL, smoke, Tailscale, NGINX Gateway Fabric, and init-app.
 ```
 
 ## Prerequisites
@@ -31,7 +32,8 @@ pnpm install
 ```
 
 `init:app` rewrites the name, the stack name, and the ports. Host 4210 becomes
-node port 30210 and registry port 5030. Record the row in `PORTS.md` (the
+node port 30210, registry port 5030, gateway host port 4290, and gateway node
+port 30290. Record the row in `PORTS.md` (the
 script updates the template row). Do not reuse a port from the table.
 
 ## Daily commands
@@ -43,7 +45,7 @@ pnpm typecheck
 pnpm build && pnpm start
 
 pnpm infra:plan   # what would change
-pnpm infra:up     # create or update the cluster, then print the address
+pnpm infra:up     # create or update the cluster, install NGINX Gateway Fabric, print the address
 pnpm infra:down   # delete the per-app live cluster too
 pnpm infra:prod   # deploy into the shared kind cluster (does not create one)
 pnpm url          # print the address again
@@ -52,6 +54,7 @@ pnpm smoke -- https://the-tunnel.example
 ```
 
 After `infra:up` the process is at http://127.0.0.1:4200 (node port 30200, registry 5020).
+The gateway data plane is at http://127.0.0.1:4280 (gateway node port 30280).
 
 `infra:up` creates a kind cluster for this app alone. On a machine that already
 runs other kind clusters, that is another node container. Prefer the shared
@@ -85,6 +88,31 @@ scripts/tailscale-serve.sh down     # removes only this HTTPS port
 
 Port 443 is reserved for T3 Code. The script refuses it.
 
+## Gateway
+
+The NGINX Gateway Fabric (NGF) data plane is a fourth door, next to the
+loopback NodePort, the tunnel, and Tailscale. It does not replace them.
+
+`pnpm infra:up` runs `scripts/install-nginx-gateway.sh live` after the deploy.
+That script installs NGF v2.6.3 into the per-app cluster only (context
+`kind-<name>`, always passed with `--context`): the Gateway API CRDs from the
+NGF `v2.6.3` ref, NGF's CRDs, and the NodePort deploy. It then pins the data
+plane's listener port 80 to `gatewayNodePort` through the class's
+`NginxProxy` (`nginx-gateway-proxy-config`) and applies a Gateway with no
+routes in the app namespace. kind maps that node port to `127.0.0.1` on
+`gatewayHostPort`, so before any route exists NGINX answers 404:
+
+```sh
+kubectl --context kind-kind-app get gatewayclass nginx            # ACCEPTED True
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4280/   # 404
+```
+
+Set `gatewayClassName`, `gatewayHostPort`, and `gatewayNodePort` in
+`infra/app.config.ts`. `gatewayNodePort` has to be 30000-32767, like
+`nodePort`, or the config fails to load. The installer provides class `nginx`
+and refuses another class name. The script fetches the manifests from GitHub,
+so it needs network access, and `kubectl kustomize` needs `git`.
+
 ## Secrets
 
 ```sh
@@ -107,7 +135,7 @@ shell when `publish` is `named`. See below.
 
 | Resource | Role |
 | --- | --- |
-| `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, host port bound to `127.0.0.1`. Stage `prod` does not create this. |
+| `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, the host port and the gateway host port bound to `127.0.0.1`. Stage `prod` does not create this. |
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
@@ -165,6 +193,22 @@ cluster, which maps the node port onto `127.0.0.1`. The shared cluster is not
 created with those `extraPortMappings`. For a public HTTPS name, set `publish`
 to `named` and export `CLOUDFLARE_TUNNEL_TOKEN` before deploy. The tunnel pod
 dials out; it does not need a host port. `kubectl` uses `--context kind-prod`.
+
+NGINX Gateway Fabric goes onto the shared cluster once, by hand, not from
+`pnpm infra:prod`:
+
+```sh
+scripts/install-nginx-gateway.sh prod
+```
+
+With no argument the script also means `prod`. Before it fetches or applies
+anything, it runs the same check as `pnpm infra:prod` (`infra/prod-cluster.ts`):
+the context must be exactly `kind-${PROD_KIND_CLUSTER:-prod}` and must be in
+the kubeconfig Alchemy reads. `PROD_KUBE_CONTEXT=kind-miniplan` or any other
+context exits non-zero. On prod it installs the CRDs and the controller and
+waits for class `nginx` to be Accepted. It pins no node port and applies no
+Gateway: the shared cluster has no `extraPortMappings`, and one class-wide pin
+would collide between apps.
 
 Images are built on the machine that runs the deploy and pushed to
 `PROD_REGISTRY` (default `ghcr.io/andysolomon`), not to the per-app kind
