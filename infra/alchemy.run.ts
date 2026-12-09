@@ -26,6 +26,7 @@ import * as Alchemy from 'alchemy'
 import * as Effect from 'effect/Effect'
 import { appConfig } from './app.config.ts'
 import { kubeContextName, provideCluster } from './cluster.ts'
+import { podDisruptionBudget } from './disruption.ts'
 import { loadLocalEnv, stageFromArgv } from './env.ts'
 import { provideExposure } from './exposure.ts'
 import { provideGateway } from './gateway.ts'
@@ -64,6 +65,12 @@ export default Alchemy.Stack(
     const workload = yield* provideWorkload(cluster, appConfig.name, appConfig, profile, secrets)
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
     const gateway = yield* provideGateway(cluster, namespace, appConfig, profile, workload.serviceName)
+
+    // PodDisruptionBudget (infra/disruption.ts): only at 2+ replicas.
+    const pdb = podDisruptionBudget(appConfig, profile, namespace.name)
+    if (pdb !== undefined) {
+      yield* Kubernetes.Manifest('PodDisruptionBudget', { cluster, manifest: pdb })
+    }
 
     // Opt-in Postgres (infra/postgres.ts). Needs the CNPG operator on this
     // cluster (scripts/install-cnpg.sh). The operator writes Secret postgres-app.

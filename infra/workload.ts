@@ -7,6 +7,11 @@ import type { StageProfile } from './stage-profile.ts'
 
 const APP_UID = 1000
 
+/** The labels on the serving pods. The Deployment selector and the PodDisruptionBudget both match them. */
+export function servingLabels(config: Pick<AppConfig, 'name'>): { 'app.kubernetes.io/name': string } {
+  return { 'app.kubernetes.io/name': config.name }
+}
+
 export interface Workload {
   /** Content-addressed image reference. An Alchemy `Output` until deploy. */
   readonly imageUri: unknown
@@ -54,7 +59,7 @@ export const provideWorkload = (
       },
     })
 
-    const labels = { 'app.kubernetes.io/name': config.name }
+    const labels = servingLabels(config)
     yield* Kubernetes.Manifest('App', {
       cluster,
       manifest: servingDeploymentManifest(config, profile, {
