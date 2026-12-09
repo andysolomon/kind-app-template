@@ -84,3 +84,24 @@ describe('appConfig postgres field', () => {
     }
   })
 })
+
+describe('appConfig deploy field', () => {
+  it("defaults to 'alchemy', so the stack applies the app as it always has", () => {
+    assert.equal(appConfig.deploy, 'alchemy')
+  })
+
+  it('accepts alchemy and argocd', () => {
+    for (const deploy of ['alchemy', 'argocd'] as const) {
+      assert.doesNotThrow(() => validateAppConfig(fixture({ deploy })))
+    }
+  })
+
+  it('rejects any other value', () => {
+    for (const deploy of ['argo', 'ArgoCD', '', undefined]) {
+      assert.throws(
+        () => validateAppConfig(fixture({ deploy: deploy as unknown as AppConfig['deploy'] })),
+        new RegExp(`^Error: deploy must be alchemy or argocd, got ${String(deploy)}$`),
+      )
+    }
+  })
+})

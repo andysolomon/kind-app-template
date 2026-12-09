@@ -18,10 +18,20 @@
  * `postgres`: when true, the stack applies one CloudNativePG `Cluster`
  * (infra/postgres.ts) in the app namespace. Install the operator on that
  * stage's cluster first with `scripts/install-cnpg.sh live|prod`.
+ *
+ * `deploy` (every stage):
+ *   "alchemy" — the stack applies everything, as it always has
+ *   "argocd"  — the serving Deployment, Gateway, HTTPRoute, HPA and PDB come
+ *               from Argo CD (infra/argocd/<stage>/, rendered by
+ *               infra/render-argocd.ts). The stack keeps the namespace, the
+ *               Services, the tunnel, secrets and Postgres (infra/deploy-mode.ts).
+ *               The stack never installs Argo CD (scripts/install-argocd.sh).
  */
 
 export type PublishMode = 'none' | 'quick' | 'named'
 export type RolloutStrategy = 'Recreate' | 'RollingUpdate'
+export type DeployMode = 'alchemy' | 'argocd'
+export const DEPLOY_MODES: readonly DeployMode[] = ['alchemy', 'argocd']
 
 export interface AppConfig {
   readonly name: string
@@ -37,6 +47,7 @@ export interface AppConfig {
   readonly strategy: RolloutStrategy
   readonly publish: PublishMode
   readonly postgres: boolean
+  readonly deploy: DeployMode
   readonly env: Readonly<Record<string, string>>
   readonly secretKeys: readonly string[]
   readonly resources: {
@@ -59,6 +70,7 @@ export const appConfig = {
   strategy: 'Recreate',
   publish: 'none',
   postgres: false,
+  deploy: 'alchemy',
   env: {
     APP_NAME: 'kind-app',
     APP_VERSION: '0.1.0',
@@ -108,6 +120,9 @@ export function validateAppConfig(config: AppConfig): void {
   if (config.replicas < 1) throw new Error('replicas must be at least 1')
   if (typeof config.postgres !== 'boolean') {
     throw new Error(`postgres must be true or false, got ${String(config.postgres)}`)
+  }
+  if (!DEPLOY_MODES.includes(config.deploy)) {
+    throw new Error(`deploy must be ${DEPLOY_MODES.join(' or ')}, got ${String(config.deploy)}`)
   }
   if (new Set(config.secretKeys).size !== config.secretKeys.length) {
     throw new Error('secretKeys contains a duplicate')

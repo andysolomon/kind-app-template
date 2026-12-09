@@ -13,6 +13,11 @@ export interface ResolvedSecrets {
   readonly tunnelSecretName: string | undefined
 }
 
+/** The app Secret's name. Argo CD's rendered Deployment (infra/argocd.ts) names it too. */
+export function appSecretName(config: Pick<AppConfig, 'name'>): string {
+  return `${config.name}-env`
+}
+
 /**
  * Copy opted-in keys from the local environment into a Kubernetes Secret.
  * Missing keys are skipped, so a checkout with no `.env` still deploys.
@@ -36,14 +41,14 @@ export const provideSecrets = (
       pairs.push([key, value.value])
     }
 
-    const appSecretName = pairs.length === 0 ? undefined : `${config.name}-env`
-    if (appSecretName !== undefined) {
+    const secretName = pairs.length === 0 ? undefined : appSecretName(config)
+    if (secretName !== undefined) {
       yield* Kubernetes.Manifest('AppSecret', {
         cluster,
         manifest: {
           apiVersion: 'v1',
           kind: 'Secret',
-          metadata: { name: appSecretName, namespace },
+          metadata: { name: secretName, namespace },
           type: 'Opaque',
           stringData: Object.fromEntries(pairs),
         },
@@ -51,7 +56,7 @@ export const provideSecrets = (
     }
 
     if (config.publish !== 'named') {
-      return { appSecretName, tunnelSecretName: undefined } satisfies ResolvedSecrets
+      return { appSecretName: secretName, tunnelSecretName: undefined } satisfies ResolvedSecrets
     }
 
     const token = yield* Config.Redacted('CLOUDFLARE_TUNNEL_TOKEN')
@@ -69,5 +74,5 @@ export const provideSecrets = (
         stringData: { CLOUDFLARE_TUNNEL_TOKEN: token },
       },
     })
-    return { appSecretName, tunnelSecretName } satisfies ResolvedSecrets
+    return { appSecretName: secretName, tunnelSecretName } satisfies ResolvedSecrets
   })

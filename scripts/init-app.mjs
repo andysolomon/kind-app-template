@@ -7,7 +7,7 @@
 // hostPort + 820 (4200 -> 5020). The NGINX Gateway Fabric pair defaults to
 // gatewayHostPort = hostPort + 80 and gatewayNodePort = hostPort + 26080
 // (4200 -> 4280 and 30280). Then run `pnpm install` so the lockfile matches
-// the renamed packages.
+// the renamed packages, and `pnpm argocd:render` so infra/argocd/ names the app.
 
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -120,7 +120,8 @@ console.log(`  nodePort  ${nodePort}`)
 console.log(`  registry  ${registryPort}`)
 console.log(`  gateway   http://127.0.0.1:${gatewayHostPort} (node port ${gatewayNodePort})`)
 console.log(`  tailscale ${tailscalePort}`)
-console.log('Run pnpm install so the lockfile matches the renamed packages.')
+console.log('Run pnpm install so the lockfile matches the renamed packages,')
+console.log('then pnpm argocd:render to rewrite infra/argocd/ for the new name.')
 
 function parseArgs(argv) {
   /** @type {Record<string, string>} */
