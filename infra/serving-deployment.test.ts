@@ -58,6 +58,7 @@ const templateDeployment = {
             startupProbe: { httpGet: { path: '/healthz', port: 3000 }, timeoutSeconds: 2, periodSeconds: 2, failureThreshold: 30 },
             readinessProbe: { httpGet: { path: '/readyz', port: 3000 }, timeoutSeconds: 2, periodSeconds: 5 },
             livenessProbe: { httpGet: { path: '/healthz', port: 3000 }, timeoutSeconds: 2, periodSeconds: 10, failureThreshold: 3 },
+            lifecycle: { preStop: { sleep: { seconds: 5 } } },
           },
         ],
       },

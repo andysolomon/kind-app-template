@@ -7,6 +7,8 @@ import type { ResolvedSecrets } from './secrets.ts'
 import type { StageProfile } from './stage-profile.ts'
 
 const APP_UID = 1000
+/** How long a terminating serving pod keeps accepting connections before SIGTERM. */
+export const PRESTOP_SLEEP_SECONDS = 5
 
 /** The labels on the serving pods. The Deployment selector and the PodDisruptionBudget both match them. */
 export function servingLabels(config: Pick<AppConfig, 'name'>): { 'app.kubernetes.io/name': string } {
@@ -149,6 +151,12 @@ export function servingDeploymentManifest<Image = string, ServiceAccount = strin
                 periodSeconds: 10,
                 failureThreshold: 3,
               }),
+              // On eviction or a rollout, endpoints and kube-proxy drop the pod a
+              // moment after SIGTERM. Without this pause the server closes first
+              // and a request routed in that gap is refused (seen on every few
+              // drains in the README's multi-node rehearsal). The kubelet runs
+              // preStop before SIGTERM; 5s fits well inside the 30s grace period.
+              lifecycle: { preStop: { sleep: { seconds: PRESTOP_SLEEP_SECONDS } } },
             },
           ],
         },
