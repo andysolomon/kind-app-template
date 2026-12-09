@@ -18,7 +18,8 @@
  *   pnpm url             print the local address, and the quick-tunnel address
  *
  * Change the app in app.config.ts. The modules next to this file are the
- * pieces: cluster, secrets, workload, exposure, gateway.
+ * pieces: cluster, secrets, workload, exposure, gateway. stage-profile.ts
+ * holds the per-stage values; a stage without a profile fails the deploy.
  */
 import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Alchemy from 'alchemy'
@@ -30,6 +31,7 @@ import { provideExposure } from './exposure.ts'
 import { provideGateway } from './gateway.ts'
 import { postgresCluster } from './postgres.ts'
 import { provideSecrets } from './secrets.ts'
+import { stageProfile } from './stage-profile.ts'
 import { provideWorkload } from './workload.ts'
 
 if (stageFromArgv() !== 'prod') loadLocalEnv()
@@ -43,6 +45,11 @@ export default Alchemy.Stack(
   },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
+    // Fails closed on a stage with no profile, before any cluster is touched.
+    const profile = yield* Effect.try({
+      try: () => stageProfile(stage, appConfig),
+      catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+    }).pipe(Effect.orDie)
     const cluster = yield* provideCluster(appConfig)
     const namespace = yield* Kubernetes.Manifest('Namespace', {
       cluster,
@@ -54,9 +61,9 @@ export default Alchemy.Stack(
     })
 
     const secrets = yield* provideSecrets(cluster, appConfig.name, appConfig)
-    const workload = yield* provideWorkload(cluster, appConfig.name, appConfig, secrets)
+    const workload = yield* provideWorkload(cluster, appConfig.name, appConfig, profile, secrets)
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
-    const gateway = yield* provideGateway(cluster, namespace, appConfig, workload.serviceName)
+    const gateway = yield* provideGateway(cluster, namespace, appConfig, profile, workload.serviceName)
 
     // Opt-in Postgres (infra/postgres.ts). Needs the CNPG operator on this
     // cluster (scripts/install-cnpg.sh). The operator writes Secret postgres-app.

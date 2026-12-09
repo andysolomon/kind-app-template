@@ -173,6 +173,15 @@ shell when `publish` is `named`. See below.
 pod is gone before the new one starts. A stateless app can raise `replicas`
 and switch to `"RollingUpdate"`.
 
+### Stage profiles
+
+`infra/stage-profile.ts` holds the values that differ per stage: the Gateway
+class, the serving Deployment's replicas and rollout strategy, and the
+HTTPRoute hostname. The Gateway and the `App` Deployment read them from the
+profile, not from `app.config.ts` directly. `live` and `prod` both take the
+class, `replicas` and `strategy` from `app.config.ts` and set no hostname.
+Any other stage name fails the deploy before a cluster is touched.
+
 The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
 editing the stack does not rebuild the image.

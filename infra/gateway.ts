@@ -4,11 +4,12 @@ import * as Effect from 'effect/Effect'
 import type { AppConfig } from './app.config.ts'
 import type { AppCluster } from './cluster.ts'
 import { kindContextForCluster } from './prod-cluster.ts'
+import type { StageProfile } from './stage-profile.ts'
 
 /**
- * The Gateway door: one Gateway `<name>/<name>` of `gatewayClassName` with
- * an HTTP listener on port 80, and one HTTPRoute that sends every path to
- * the app Service on `appPort`. It sits beside the loopback NodePort, the
+ * The Gateway door: one Gateway `<name>/<name>` of the stage profile's
+ * `gatewayClassName` (infra/stage-profile.ts) with an HTTP listener on port
+ * 80, and one HTTPRoute that sends every path to the app Service on `appPort`. It sits beside the loopback NodePort, the
  * tunnel and Tailscale, and replaces none of them.
  *
  * The Gateway API CRDs and the NGINX Gateway Fabric controller come from
@@ -41,13 +42,13 @@ export function gatewayName(config: AppConfig): string {
  * `namespace` is a string in tests and the Namespace resource's `name` output
  * in the stack, which makes the Gateway wait for the Namespace.
  */
-export function gatewayManifest<Namespace = string>(config: AppConfig, namespace: Namespace) {
+export function gatewayManifest<Namespace = string>(config: AppConfig, profile: StageProfile, namespace: Namespace) {
   return {
     apiVersion: 'gateway.networking.k8s.io/v1',
     kind: 'Gateway',
     metadata: { name: gatewayName(config), namespace },
     spec: {
-      gatewayClassName: config.gatewayClassName,
+      gatewayClassName: profile.gatewayClassName,
       listeners: [
         {
           name: GATEWAY_LISTENER_NAME,
@@ -61,12 +62,14 @@ export function gatewayManifest<Namespace = string>(config: AppConfig, namespace
 }
 
 /**
- * No `hostnames`: the route matches any Host, so http://127.0.0.1:<gatewayHostPort>
+ * `hostnames` only when the stage profile sets a hostname. `live` and `prod`
+ * set none, so the route matches any Host and http://127.0.0.1:<gatewayHostPort>
  * reaches the app. `gateway` is the Gateway's name, or its resource output in
  * the stack, which makes the route wait for the Gateway.
  */
 export function httpRouteManifest<Namespace = string, Gateway = string>(
   config: AppConfig,
+  profile: StageProfile,
   namespace: Namespace,
   gateway: Gateway,
   serviceName: string,
@@ -76,6 +79,7 @@ export function httpRouteManifest<Namespace = string, Gateway = string>(
     kind: 'HTTPRoute',
     metadata: { name: config.name, namespace },
     spec: {
+      ...(profile.hostname === undefined ? {} : { hostnames: [profile.hostname] }),
       parentRefs: [{ name: gateway, sectionName: GATEWAY_LISTENER_NAME }],
       rules: [{ backendRefs: [{ name: serviceName, port: config.appPort }] }],
     },
@@ -169,6 +173,7 @@ export const provideGateway = (
   cluster: AppCluster,
   namespace: Kubernetes.Manifest,
   config: AppConfig,
+  profile: StageProfile,
   serviceName: string,
   kubectl: Kubectl = runKubectl,
 ) =>
@@ -189,12 +194,12 @@ export const provideGateway = (
 
     const gateway = yield* Kubernetes.Manifest('Gateway', {
       cluster,
-      manifest: gatewayManifest(config, namespace.name),
+      manifest: gatewayManifest(config, profile, namespace.name),
     })
 
     yield* Kubernetes.Manifest('HTTPRoute', {
       cluster,
-      manifest: httpRouteManifest(config, namespace.name, gateway.name, serviceName),
+      manifest: httpRouteManifest(config, profile, namespace.name, gateway.name, serviceName),
     })
 
     return { applied: true } satisfies GatewayDoor
