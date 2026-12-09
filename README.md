@@ -141,6 +141,7 @@ shell when `publish` is `named`. See below.
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
 | `Service` / `NodePort` | ClusterIP for the tunnel, and a NodePort. On `live`, kind maps that node port to loopback. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
+| `Postgres` | Only when `postgres` is true: the CloudNativePG `Cluster` `postgres`. Needs the operator (see Postgres below). |
 
 `replicas: 1` and `strategy: "Recreate"` are the single-writer default: the old
 pod is gone before the new one starts. A stateless app can raise `replicas`
@@ -299,6 +300,56 @@ apply it with kubectl as above.
   recreating the cluster, install the controller again and re-seal from the
   source values. A backup of that key is a plaintext private key: it never
   goes in git.
+
+## Postgres (opt-in)
+
+With `postgres: true` in `infra/app.config.ts`, the stack applies one
+[CloudNativePG](https://cloudnative-pg.io/) `Cluster` named `postgres` in the
+app namespace (`infra/postgres.ts`): one instance, a 1Gi PVC, database
+`appdb` owned by `appuser`. The spec names no password. The operator
+generates one and writes it to Secret `postgres-app` in the same namespace.
+The default is `false`, and the stack applies nothing for Postgres. The app
+Deployment does not read that Secret yet.
+
+The `Cluster` kind comes from the operator, so install it first, once per
+cluster. `pnpm infra:up` and `pnpm infra:prod` never run this:
+
+```sh
+scripts/install-cnpg.sh live   # this app's live cluster (KUBE_CONTEXT in scripts/app.env)
+scripts/install-cnpg.sh prod   # kind-${PROD_KIND_CLUSTER:-prod} only
+```
+
+The script downloads the pinned
+[v1.29.1](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.29.1)
+`cnpg-1.29.1.yaml`, checks it against its sha256, applies it with
+`kubectl apply --server-side`, and waits for `cnpg-controller-manager` in
+`cnpg-system`. Every kubectl call passes `--context`. `prod` follows the stage
+guard: `PROD_KUBE_CONTEXT` must be exactly `kind-<PROD_KIND_CLUSTER>`, and
+`kind-readaloud`, `kind-miniplan` or any other name exits 1 before anything is
+downloaded or applied. A context missing from the kubeconfig also exits 1.
+
+On `live` the cluster has to exist before the operator can go on it. Run
+`pnpm infra:up` once with `postgres: false`, install the operator, then set
+`postgres: true` and run `pnpm infra:up` again. With `postgres: true` and no
+operator, the deploy fails because the API server doesn't know the `Cluster`
+kind.
+
+Check it. Print the Secret's key names, never its values:
+
+```sh
+ctx=kind-kind-app ns=kind-app   # or kind-prod and the app's namespace
+kubectl --context "$ctx" get crds | grep clusters.postgresql.cnpg.io
+kubectl --context "$ctx" -n "$ns" get cluster postgres     # STATUS Cluster in healthy state, PRIMARY postgres-1
+kubectl --context "$ctx" -n "$ns" get secret postgres-app -o jsonpath='{.data}' | jq keys
+kubectl --context "$ctx" -n "$ns" get pvc postgres-1       # 1Gi, Bound
+```
+
+The data lives on PVC `postgres-1`, not in the pod. Deleting the pod
+(`kubectl --context "$ctx" -n "$ns" delete pod postgres-1`) brings back a new
+`postgres-1` on the same PVC with the rows intact. Deleting the `Cluster`
+(`postgres: false` and deploy, or `pnpm infra:prod:down`) deletes the PVC and
+the data with it. `pnpm infra:down` deletes the whole live cluster. There are
+no backups and no second instance.
 
 ## Argo CD (opt-in)
 

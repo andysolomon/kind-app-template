@@ -14,6 +14,10 @@
  * Gateway (NGINX Gateway Fabric, `scripts/install-nginx-gateway.sh`): on stage
  * `live` the data plane's listener port 80 is pinned to `gatewayNodePort`,
  * which kind maps to http://127.0.0.1:<gatewayHostPort>.
+ *
+ * `postgres`: when true, the stack applies one CloudNativePG `Cluster`
+ * (infra/postgres.ts) in the app namespace. Install the operator on that
+ * stage's cluster first with `scripts/install-cnpg.sh live|prod`.
  */
 
 export type PublishMode = 'none' | 'quick' | 'named'
@@ -32,6 +36,7 @@ export interface AppConfig {
   readonly replicas: number
   readonly strategy: RolloutStrategy
   readonly publish: PublishMode
+  readonly postgres: boolean
   readonly env: Readonly<Record<string, string>>
   readonly secretKeys: readonly string[]
   readonly resources: {
@@ -53,6 +58,7 @@ export const appConfig = {
   replicas: 1,
   strategy: 'Recreate',
   publish: 'none',
+  postgres: false,
   env: {
     APP_NAME: 'kind-app',
     APP_VERSION: '0.1.0',
@@ -100,6 +106,9 @@ export function validateAppConfig(config: AppConfig): void {
     throw new Error('nodePort and gatewayNodePort must differ')
   }
   if (config.replicas < 1) throw new Error('replicas must be at least 1')
+  if (typeof config.postgres !== 'boolean') {
+    throw new Error(`postgres must be true or false, got ${String(config.postgres)}`)
+  }
   if (new Set(config.secretKeys).size !== config.secretKeys.length) {
     throw new Error('secretKeys contains a duplicate')
   }

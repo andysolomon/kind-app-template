@@ -6,7 +6,8 @@
  *   namespace
  *     ├─ image Deployment (scaled to zero; builds and pushes the image)
  *     ├─ serving Deployment / Service
- *     └─ optional cloudflared tunnel
+ *     ├─ optional cloudflared tunnel
+ *     └─ optional CloudNativePG Cluster `postgres` (`postgres: true`)
  *
  *   pnpm infra:up        create or update the per-app cluster
  *   pnpm infra:plan      show what would change on that cluster
@@ -25,6 +26,7 @@ import { appConfig } from './app.config.ts'
 import { kubeContextName, provideCluster } from './cluster.ts'
 import { loadLocalEnv, stageFromArgv } from './env.ts'
 import { provideExposure } from './exposure.ts'
+import { postgresCluster } from './postgres.ts'
 import { provideSecrets } from './secrets.ts'
 import { provideWorkload } from './workload.ts'
 
@@ -40,7 +42,7 @@ export default Alchemy.Stack(
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
     const cluster = yield* provideCluster(appConfig)
-    yield* Kubernetes.Manifest('Namespace', {
+    const namespace = yield* Kubernetes.Manifest('Namespace', {
       cluster,
       manifest: {
         apiVersion: 'v1',
@@ -52,6 +54,12 @@ export default Alchemy.Stack(
     const secrets = yield* provideSecrets(cluster, appConfig.name, appConfig)
     const workload = yield* provideWorkload(cluster, appConfig.name, appConfig, secrets)
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
+
+    // Opt-in Postgres (infra/postgres.ts). Needs the CNPG operator on this
+    // cluster (scripts/install-cnpg.sh). The operator writes Secret postgres-app.
+    if (appConfig.postgres) {
+      yield* Kubernetes.Manifest('Postgres', { cluster, manifest: postgresCluster(namespace.name) })
+    }
 
     return {
       // The loopback host port is an extraPortMapping on the per-app live

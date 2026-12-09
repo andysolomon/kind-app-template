@@ -63,3 +63,24 @@ describe('appConfig gateway fields', () => {
     assert.throws(() => validateAppConfig(fixture({ nodePort: 4200 })), /nodePort must be 30000-32767, got 4200/)
   })
 })
+
+describe('appConfig postgres field', () => {
+  it('defaults to false, so no Cluster is applied without the operator', () => {
+    assert.equal(appConfig.postgres, false)
+  })
+
+  it('accepts true and false', () => {
+    for (const postgres of [true, false]) {
+      assert.doesNotThrow(() => validateAppConfig(fixture({ postgres })))
+    }
+  })
+
+  it('rejects a value that is not a boolean', () => {
+    for (const postgres of ['true', 1, undefined, null]) {
+      assert.throws(
+        () => validateAppConfig(fixture({ postgres: postgres as unknown as boolean })),
+        new RegExp(`^Error: postgres must be true or false, got ${String(postgres)}$`),
+      )
+    }
+  })
+})
