@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { type AppConfig, appConfig, type RolloutStrategy } from './app.config.ts'
+import { type AppConfig, appConfig, DATABASE_ENV_KEYS, type RolloutStrategy } from './app.config.ts'
 import type { ImageSource } from './image-source.ts'
 import { stageProfile } from './stage-profile.ts'
-import { rollout, servingDeploymentManifest, servingServiceAccountManifest } from './workload.ts'
+import { containerEnv, rollout, servingDeploymentManifest, servingServiceAccountManifest } from './workload.ts'
 
 const strategies = ['Recreate', 'RollingUpdate'] as const satisfies readonly RolloutStrategy[]
 // Fails typecheck when RolloutStrategy gains a value this test does not cover.
@@ -102,4 +102,63 @@ describe('serving pod ServiceAccount', () => {
       assert.equal(account.automountServiceAccountToken, false)
     })
   }
+})
+
+describe('containerEnv', () => {
+  const base = fixture({ appPort: 3000, env: { APP_NAME: 'kind-app', APP_VERSION: '0.1.0' } })
+  const plain = [
+    { name: 'HOST', value: '0.0.0.0' },
+    { name: 'PORT', value: '3000' },
+    { name: 'APP_NAME', value: 'kind-app' },
+    { name: 'APP_VERSION', value: '0.1.0' },
+  ]
+
+  it('has no DB env and no secretKeyRef with database: false', () => {
+    const env = containerEnv({ ...base, database: false })
+    assert.deepEqual(env, plain)
+    assert.equal(env.some((entry) => entry.name.startsWith('DB_')), false)
+    assert.equal(JSON.stringify(env).includes('secretKeyRef'), false)
+  })
+
+  it('adds the CNPG endpoint and takes the login from Secret postgres-app with database: true', () => {
+    assert.deepEqual(containerEnv({ ...base, database: true }), [
+      ...plain,
+      { name: 'DB_HOST', value: 'postgres-rw' },
+      { name: 'DB_PORT', value: '5432' },
+      { name: 'DB_NAME', value: 'appdb' },
+      { name: 'DB_USER', valueFrom: { secretKeyRef: { name: 'postgres-app', key: 'username' } } },
+      { name: 'DB_PASSWORD', valueFrom: { secretKeyRef: { name: 'postgres-app', key: 'password' } } },
+    ])
+  })
+
+  it('adds exactly the names app.config.ts reserves for database: true', () => {
+    const names = containerEnv({ ...base, database: true }).map((entry) => entry.name)
+    assert.deepEqual(
+      names.filter((name) => !plain.some((entry) => entry.name === name)),
+      [...DATABASE_ENV_KEYS],
+    )
+  })
+
+  it('reaches the serving container, and changes nothing else in the Deployment', () => {
+    const pod = {
+      namespace: 'kind-app',
+      labels: { 'app.kubernetes.io/name': 'kind-app' },
+      serviceAccountName: 'kind-app',
+      image: 'localhost:5020/kind-app-image:abc123',
+      appSecretName: undefined,
+    }
+    const off = servingDeploymentManifest({ ...config, database: false }, stageProfile('live', config), pod)
+    const on = servingDeploymentManifest(
+      { ...config, postgres: true, database: true },
+      stageProfile('live', config),
+      pod,
+    )
+    const [offContainer] = off.spec.template.spec.containers
+    const [onContainer] = on.spec.template.spec.containers
+    assert.ok(offContainer !== undefined && onContainer !== undefined)
+    assert.deepEqual(onContainer.env, containerEnv({ ...config, database: true }))
+    const { template } = on.spec
+    const withOffEnv = { ...template, spec: { ...template.spec, containers: [{ ...onContainer, env: offContainer.env }] } }
+    assert.deepEqual({ ...on, spec: { ...on.spec, template: withOffEnv } }, off)
+  })
 })

@@ -172,7 +172,7 @@ in the shell when deploying either. See below.
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. Not created on `prod` when `PROD_IMAGE` is set. |
 | `ServiceAccount` | ServiceAccount `<name>` for the serving pods on every stage, not the `Image` helper's `<name>-image`. No token is mounted and no Role is bound to it, so the pods hold no Kubernetes credential and cannot read Secrets. Carries the pull secret on `prod` with `PROD_IMAGE_PULL_SECRET`. |
-| `App` | The serving Deployment, on the `<name>` ServiceAccount. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
+| `App` | The serving Deployment, on the `<name>` ServiceAccount. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. With `database: true` the container also gets `DB_HOST`, `DB_PORT`, `DB_NAME`, and `DB_USER` / `DB_PASSWORD` by reference from Secret `postgres-app` (see Postgres below). |
 | `HorizontalPodAutoscaler` | Only when `strategy` is `"RollingUpdate"`: CPU 50% on the serving Deployment, from `replicas` (at least 1) up to 5 or `replicas`, whichever is higher. See Autoscaling below. |
 | `PodDisruptionBudget` | Only when the replica floor is 2 or more (`replicas`, or the HPA's `minReplicas` when autoscaled): `minAvailable: floor - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
@@ -959,7 +959,7 @@ app namespace (`infra/postgres.ts`): one instance, a 1Gi PVC, database
 `appdb` owned by `appuser`. The spec names no password. The operator
 generates one and writes it to Secret `postgres-app` in the same namespace.
 The default is `false`, and the stack applies nothing for Postgres. The app
-Deployment does not read that Secret yet. On kind the `Cluster` names no
+reads that Secret only with `database: true` (below). On kind the `Cluster` names no
 StorageClass, so the PVC gets the cluster default (`standard`). On `eks` it
 asks for `gp3` (`spec.storage.storageClass`), which the EKS runbook creates.
 
@@ -1002,6 +1002,36 @@ The data lives on PVC `postgres-1`, not in the pod. Deleting the pod
 (`postgres: false` and deploy, or `pnpm infra:prod:down`) deletes the PVC and
 the data with it. `pnpm infra:down` deletes the whole live cluster. There are
 no backups and no second instance.
+
+### The app's database settings
+
+`database: true` in `infra/app.config.ts` hands the serving container the
+Cluster's endpoint and login (`containerEnv` in `infra/workload.ts`). It needs
+`postgres: true`; `database: true` alone fails when the config loads. The
+default is `false`, and then the container has no `DB_` variables and reads no
+Secret, so a default deploy needs no operator.
+
+| Variable | Value |
+| --- | --- |
+| `DB_HOST` | `postgres-rw`, the operator's Service for the primary |
+| `DB_PORT` | `5432` |
+| `DB_NAME` | `appdb` |
+| `DB_USER` | `secretKeyRef` Secret `postgres-app`, key `username` |
+| `DB_PASSWORD` | `secretKeyRef` Secret `postgres-app`, key `password` |
+
+The password is a reference, so it is never in the manifest, in
+`infra/argocd/`, or in Alchemy state. Don't also put a `DB_` name in `env` or
+`secretKeys`; the config refuses that. The server parses the five values into
+`config.database` (`apps/server/src/config.ts`) and doesn't connect: `/readyz`
+does not depend on Postgres. Until the `Cluster` has written `postgres-app`,
+a new pod waits in `CreateContainerConfigError`, so turn `database` on in the
+same deploy as `postgres` or after it.
+
+Check it without printing the password:
+
+```sh
+kubectl --context "$ctx" -n "$ns" exec deploy/"$ns" -- env | grep ^DB_ | sed 's/PASSWORD=.*/PASSWORD=<redacted>/'
+```
 
 ## Draining a node
 

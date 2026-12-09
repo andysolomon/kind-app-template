@@ -49,4 +49,40 @@ describe('loadConfig', () => {
     assert.throws(() => loadConfig({ APP_VERSION: ' ' }), ConfigError)
     assert.throws(() => loadConfig({ SHUTDOWN_DRAIN_MS: '120001' }), ConfigError)
   })
+
+  it('has no database settings when no DB_ key is set', () => {
+    assert.equal('database' in loadConfig({}), false)
+    assert.equal('database' in loadConfig({ DB_HOST: '', DB_PASSWORD: '' }), false)
+  })
+
+  it('reads the settings the Deployment sets with database: true', () => {
+    const config = loadConfig({
+      DB_HOST: 'postgres-rw',
+      DB_PORT: '5432',
+      DB_NAME: 'appdb',
+      DB_USER: 'appuser',
+      DB_PASSWORD: 'hunter2',
+    })
+    assert.deepEqual(config.database, {
+      host: 'postgres-rw',
+      port: 5432,
+      name: 'appdb',
+      user: 'appuser',
+      password: 'hunter2',
+    })
+  })
+
+  it('rejects partial settings by key name, without echoing the password', () => {
+    assert.throws(
+      () => loadConfig({ DB_HOST: 'postgres-rw', DB_PASSWORD: 'hunter2' }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.message === 'database settings are incomplete, missing DB_PORT, DB_NAME, DB_USER' &&
+        !error.message.includes('hunter2'),
+    )
+    const full = { DB_HOST: 'h', DB_NAME: 'n', DB_USER: 'u', DB_PASSWORD: 'hunter2' }
+    for (const DB_PORT of ['nope', '0', '65536']) {
+      assert.throws(() => loadConfig({ ...full, DB_PORT }), ConfigError)
+    }
+  })
 })

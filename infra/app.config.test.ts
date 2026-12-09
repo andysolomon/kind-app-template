@@ -105,3 +105,44 @@ describe('appConfig deploy field', () => {
     }
   })
 })
+
+describe('appConfig database field', () => {
+  it('defaults to false, so the app reads no Secret without the operator', () => {
+    assert.equal(appConfig.database, false)
+  })
+
+  it('accepts true alongside postgres: true, and false either way', () => {
+    assert.doesNotThrow(() => validateAppConfig(fixture({ postgres: true, database: true })))
+    for (const postgres of [true, false]) {
+      assert.doesNotThrow(() => validateAppConfig(fixture({ postgres, database: false })))
+    }
+  })
+
+  it('refuses database: true without postgres: true', () => {
+    assert.throws(
+      () => validateAppConfig(fixture({ postgres: false, database: true })),
+      /^Error: database: true needs postgres: true \(the CNPG Cluster writes Secret postgres-app\)$/,
+    )
+  })
+
+  it('rejects a value that is not a boolean', () => {
+    for (const database of ['true', 1, undefined, null]) {
+      assert.throws(
+        () => validateAppConfig(fixture({ postgres: true, database: database as unknown as boolean })),
+        new RegExp(`^Error: database must be true or false, got ${String(database)}$`),
+      )
+    }
+  })
+
+  it('refuses env or secretKeys that would shadow a DB_ variable', () => {
+    assert.throws(
+      () => validateAppConfig(fixture({ postgres: true, database: true, env: { DB_HOST: 'elsewhere' } })),
+      /^Error: DB_HOST is set by database: true; remove it from env and secretKeys$/,
+    )
+    assert.throws(
+      () => validateAppConfig(fixture({ postgres: true, database: true, secretKeys: ['DB_PASSWORD'] })),
+      /^Error: DB_PASSWORD is set by database: true; remove it from env and secretKeys$/,
+    )
+    assert.doesNotThrow(() => validateAppConfig(fixture({ database: false, env: { DB_HOST: 'elsewhere' } })))
+  })
+})
