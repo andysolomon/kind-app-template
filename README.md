@@ -29,6 +29,7 @@ a local Docker daemon.
 pnpm install
 pnpm init:app -- --name my-app --host-port 4210
 pnpm install
+pnpm argocd:render   # infra/argocd/ names the new app (see Argo CD)
 ```
 
 `init:app` rewrites the name, the stack name, and the ports. Host 4210 becomes
@@ -178,6 +179,10 @@ in the shell when deploying either. See below.
 | `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh` on kind, the EKS runbook on `eks`). One HTTP listener on port 80, and a route with no hostnames to the app Service. Class `nginx` on `live` and `prod`, `alb` on `eks`. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
 | `Postgres` | Only when `postgres` is true: the CloudNativePG `Cluster` `postgres`. Needs the operator (see Postgres below). |
+
+With `deploy: 'argocd'` the `App`, `HorizontalPodAutoscaler`,
+`PodDisruptionBudget` and `Gateway` / `HTTPRoute` rows come from Argo CD
+instead and nothing is built. See Argo CD below.
 
 `replicas: 1` and `strategy: "Recreate"` are the single-writer default: the old
 pod is gone before the new one starts. A stateless app switches to
@@ -759,7 +764,7 @@ end. No script runs any of this. Use the exports from the ALB section
    its finalizer deletes what it synced:
 
    ```sh
-   kubectl --context "$EKS_KUBE_CONTEXT" delete -f infra/argocd-application.yaml
+   kubectl --context "$EKS_KUBE_CONTEXT" delete -f infra/argocd/eks-application.yaml
    kubectl --context "$EKS_KUBE_CONTEXT" -n argocd get application   # No resources found
    ```
 
@@ -1130,10 +1135,57 @@ Then remove the separate checkout.
 ## Argo CD (opt-in)
 
 `pnpm infra:up` and `pnpm infra:prod` never install Argo CD. It is a separate
-step per cluster, and today it reconciles one fixture, not the app.
-`infra/argocd-application.yaml` points at `infra/argocd-fixture/`, one
-`pause` Deployment with the app's pod security, in namespace
-`argocd-fixture`. Which objects Argo owns instead of Alchemy comes later.
+step per cluster. `deploy` in `infra/app.config.ts` decides who applies the
+app objects, on every stage:
+
+- `deploy: 'alchemy'` (the template default): the stack applies everything,
+  as in "What the stack creates". Argo CD, if installed, reconciles nothing of
+  this app.
+- `deploy: 'argocd'`: the stack stops applying the serving Deployment (`App`),
+  the Gateway, the HTTPRoute, the HPA and the PDB, and builds no image. Argo CD
+  applies them from `infra/argocd/<stage>/`. The stack keeps the rest.
+
+| Object | `alchemy` | `argocd` |
+| --- | --- | --- |
+| Namespace | stack | stack (the Application does not create it) |
+| Serving Deployment, Gateway, HTTPRoute, HPA, PDB | stack | Argo, from `infra/argocd/<stage>/` |
+| Image publisher (`Image`) | stack | none: the pods pull CI's GHCR image |
+| ServiceAccount `<name>` | stack | stack |
+| ClusterIP `Service`, `NodePort` | stack | stack |
+| Tunnel, `TunnelMetrics`, Secrets, Postgres | stack | stack |
+
+Why that split (`infra/deploy-mode.ts`):
+
+- The tunnel token is not in git, so the tunnel stays on the stack. The
+  NodePort stays so loopback answers without a git round trip. Neither is in
+  the Application path, and Argo tracks what it applied by annotation and
+  prunes only that, so prune never deletes them.
+- The ClusterIP Service stays too. The HTTPRoute and the quick tunnel's
+  `--url` both name it, and it selects the serving pods by label, so it does
+  not care who owns the Deployment. Both Services start answering when Argo's
+  pods are Ready.
+- The ServiceAccount stays so a pull secret never has to go to git.
+- Nothing is built. The Deployment runs the image CI pushed
+  (`ghcr.io/<repo owner>/<name>:<sha>`, see CI image), pinned by
+  `imageTag` in `infra/argocd/source.json`. The package must be public, and
+  the cluster must reach `ghcr.io`. `PROD_IMAGE` is refused in this mode.
+
+`infra/argocd/` is generated from the stack's own builders by
+`infra/render-argocd.ts`, so both modes apply the same objects:
+
+```sh
+node infra/render-argocd.ts               # after changing app.config.ts, a profile or a builder
+node infra/render-argocd.ts --sha <sha>   # pin CI's image for a default-branch commit
+node infra/render-argocd.ts --check       # exit 1 when a file is stale
+```
+
+`pnpm test` fails when a committed file differs from what the builders
+render (`infra/argocd.test.ts`). Commit the result: Argo reads
+`repoURL` at `targetRevision` (both in `source.json`) from GitHub, not this
+checkout. To try a branch, set `targetRevision` to it and re-render. A repo
+made from this template changes `repoURL`, which also changes the GHCR owner.
+With `secretKeys`, the Deployment reads Secret `<name>-env`; set the values in
+`.env` (or the shell on prod) before the deploy, or its pods cannot start.
 
 Install Argo CD v3.4.3 server-side into namespace `argocd`:
 
@@ -1150,24 +1202,30 @@ from the kubeconfig also stops it. The script creates the namespace, runs
 `kubectl apply --server-side -n argocd -f` on the upstream `install.yaml`,
 and waits for the Deployments and the application controller.
 
-Apply the Application. Argo reads `infra/argocd-fixture` from GitHub at
-`targetRevision` (`main`), not from this checkout, so the fixture has to be
-pushed. To try a branch, change `targetRevision` to it first. A repo made
-from this template changes `repoURL` too.
+Hand the app to Argo. Set `deploy: 'argocd'`, deploy the stack (it removes
+its own serving Deployment, Gateway, HTTPRoute, HPA and PDB, so the app is
+down until Argo syncs), then apply the stage's Application:
 
 ```sh
-ctx=kind-prod   # or kind-kind-app
-kubectl --context "$ctx" apply -f infra/argocd-application.yaml
-kubectl --context "$ctx" -n argocd get application   # SYNC STATUS Synced, HEALTH Healthy
+ctx=kind-kind-app   # or kind-prod
+pnpm --filter ./infra run up    # live; or pnpm infra:prod (the full pnpm infra:up waits on a Gateway Argo has not applied yet)
+kubectl --context "$ctx" apply -f infra/argocd/live-application.yaml   # or prod-application.yaml
+kubectl --context "$ctx" -n argocd get application kind-app            # SYNC STATUS Synced, HEALTH Healthy
+pnpm smoke
 ```
 
-`syncPolicy.automated` has `prune: true` and `selfHeal: true`. A hand edit is
-reverted, and an object removed from git is deleted:
+`syncPolicy.automated` has `prune: true` and `selfHeal: true`. A hand edit
+inside the path is reverted, and the stack's tunnel survives it:
 
 ```sh
-kubectl --context "$ctx" -n argocd-fixture scale deploy/argocd-fixture --replicas=3
-kubectl --context "$ctx" -n argocd-fixture get deploy argocd-fixture -w   # back to 1
+kubectl --context "$ctx" -n kind-app scale deploy/kind-app --replicas=3
+kubectl --context "$ctx" -n kind-app get deploy -w   # kind-app back to 1; kind-app-tunnel still there with publish: quick
 ```
+
+Back to `alchemy`: delete the Application first (its finalizer deletes what
+it synced, never the stack's objects), then set `deploy: 'alchemy'` and
+deploy. Run `alchemy destroy` only after deleting the Application, or Argo
+keeps retrying into a namespace that is gone.
 
 Log in once, change the admin password, then delete the bootstrap Secret.
 `argocd-initial-admin-secret` holds the first admin password in a
@@ -1185,8 +1243,3 @@ kubectl --context "$ctx" -n argocd delete secret argocd-initial-admin-secret
 
 The UI is at https://127.0.0.1:8081 while the port-forward runs (self-signed
 certificate, hence `--insecure`).
-
-Remove the fixture with
-`kubectl --context "$ctx" delete -f infra/argocd-application.yaml`. The
-Application's finalizer deletes the Deployment it synced first. The
-namespace `argocd-fixture` stays.

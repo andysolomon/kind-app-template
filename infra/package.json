@@ -11,6 +11,7 @@
     "prod:down": "../scripts/with-docker.sh alchemy destroy --stage prod",
     "eks": "../scripts/with-docker.sh alchemy deploy --stage eks",
     "eks:down": "../scripts/with-docker.sh alchemy destroy --stage eks",
+    "argocd:render": "node render-argocd.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test '*.test.ts'"
   },

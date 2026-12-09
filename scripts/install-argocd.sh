@@ -99,7 +99,7 @@ kc -n "$ARGOCD_NAMESPACE" rollout status statefulset/argocd-application-controll
 
 cat <<EOF_NEXT
 Argo CD ${ARGOCD_VERSION} is running in ${context}/${ARGOCD_NAMESPACE}.
-Next (README "Argo CD"):
-  kubectl --context ${context} apply -f infra/argocd-application.yaml
+Next (README "Argo CD"), with deploy: 'argocd' in infra/app.config.ts:
+  kubectl --context ${context} apply -f infra/argocd/${stage}-application.yaml
   kubectl --context ${context} -n ${ARGOCD_NAMESPACE} get application
 EOF_NEXT
