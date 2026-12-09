@@ -4,10 +4,11 @@ import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Alchemy from 'alchemy'
 import * as Effect from 'effect/Effect'
 import type { AppConfig } from './app.config.ts'
-import { resolveProdKubeConfig } from './prod-cluster.ts'
+import { resolveEksKubeConfig } from './eks-cluster.ts'
+import { type KubeconfigIo, resolveProdKubeConfig } from './prod-cluster.ts'
 
 /**
- * `live` (every stage other than `prod`) is a kind cluster on this machine,
+ * `live` (every stage other than `prod` and `eks`) is a kind cluster on this machine,
  * one per app, registry included. Two host ports are bound to loopback: the
  * app's NodePort and the NGINX Gateway Fabric data plane's pinned node port
  * (`scripts/install-nginx-gateway.sh live`). The public path is the tunnel,
@@ -18,24 +19,18 @@ import { resolveProdKubeConfig } from './prod-cluster.ts'
  * pull. Each app is still applied into its own namespace by the stack.
  * `KubeConfig` is not a resource: it is returned, not yielded, and destroy
  * does not delete the cluster.
+ *
+ * `eks` does not create a cluster either. It describes the context named by
+ * `EKS_KUBE_CONTEXT` (required, no default) and refuses every `kind-*`
+ * context, so it can never land on the shared kind cluster or a per-app one.
+ * The cluster itself comes from `eksctl create cluster -f infra/eks-cluster.yaml`,
+ * run by hand.
  */
 export const provideCluster = (config: AppConfig) =>
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
-    if (stage === 'prod') {
-      try {
-        return Kubernetes.KubeConfig(
-          resolveProdKubeConfig(process.env, {
-            home: homedir(),
-            exists: existsSync,
-            readFile: (path) => readFileSync(path, 'utf8'),
-          }),
-        )
-      } catch (cause) {
-        const error = cause instanceof Error ? cause : new Error(String(cause))
-        return yield* Effect.die(error)
-      }
-    }
+    if (stage === 'prod') return yield* guardedKubeConfig(resolveProdKubeConfig)
+    if (stage === 'eks') return yield* guardedKubeConfig(resolveEksKubeConfig)
 
     return yield* Kubernetes.LocalCluster('Cluster', {
       name: config.name,
@@ -61,6 +56,21 @@ export const provideCluster = (config: AppConfig) =>
       ],
     })
   })
+
+const kubeconfigIo: KubeconfigIo = {
+  home: homedir(),
+  exists: existsSync,
+  readFile: (path) => readFileSync(path, 'utf8'),
+}
+
+/** Run a stage's context guard; a refusal stops the stack before any apply. */
+const guardedKubeConfig = (
+  resolve: (env: NodeJS.ProcessEnv, io: KubeconfigIo) => Parameters<typeof Kubernetes.KubeConfig>[0],
+) =>
+  Effect.try({
+    try: () => Kubernetes.KubeConfig(resolve(process.env, kubeconfigIo)),
+    catch: (cause) => cause,
+  }).pipe(Effect.orDie)
 
 export type AppCluster = Kubernetes.LocalCluster | Kubernetes.Connection
 

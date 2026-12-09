@@ -18,6 +18,8 @@
     "infra:down": "pnpm --filter ./infra run down",
     "infra:prod": "pnpm --filter ./infra run prod",
     "infra:prod:down": "pnpm --filter ./infra run prod:down",
+    "infra:eks": "pnpm --filter ./infra run eks",
+    "infra:eks:down": "pnpm --filter ./infra run eks:down",
     "url": "./scripts/public-url.sh",
     "smoke": "./scripts/smoke.sh",
     "init:app": "node scripts/init-app.mjs"
