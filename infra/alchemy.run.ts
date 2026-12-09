@@ -4,7 +4,8 @@
  * another node.
  *
  *   namespace
- *     ├─ image Deployment (scaled to zero; builds and pushes the image)
+ *     ├─ image Deployment (scaled to zero; builds and pushes the image),
+ *     │  or, on prod with PROD_IMAGE, a ServiceAccount and no build
  *     ├─ serving Deployment / Service
  *     ├─ HPA (RollingUpdate only) / PodDisruptionBudget (a floor of 2+ pods)
  *     ├─ Gateway / HTTPRoute (once the Gateway API CRDs are installed)
@@ -19,7 +20,8 @@
  *   pnpm url             print the local address, and the quick-tunnel address
  *
  * Change the app in app.config.ts. The modules next to this file are the
- * pieces: cluster, secrets, workload, exposure, gateway. stage-profile.ts
+ * pieces: cluster, secrets, workload, exposure, gateway. image-source.ts
+ * decides between building the image and running PROD_IMAGE. stage-profile.ts
  * holds the per-stage values; a stage without a profile fails the deploy.
  */
 import * as Kubernetes from '@alchemy.run/kubernetes'
@@ -32,6 +34,7 @@ import { podDisruptionBudget } from './disruption.ts'
 import { loadLocalEnv, stageFromArgv } from './env.ts'
 import { provideExposure } from './exposure.ts'
 import { provideGateway } from './gateway.ts'
+import { resolveImageSource } from './image-source.ts'
 import { postgresCluster } from './postgres.ts'
 import { provideSecrets } from './secrets.ts'
 import { stageProfile } from './stage-profile.ts'
@@ -53,6 +56,11 @@ export default Alchemy.Stack(
       try: () => stageProfile(stage, appConfig),
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
     }).pipe(Effect.orDie)
+    // PROD_IMAGE from the shell (prod never loads .env); an invalid ref fails here too.
+    const imageSource = yield* Effect.try({
+      try: () => resolveImageSource(stage, process.env),
+      catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+    }).pipe(Effect.orDie)
     const cluster = yield* provideCluster(appConfig)
     const namespace = yield* Kubernetes.Manifest('Namespace', {
       cluster,
@@ -64,7 +72,7 @@ export default Alchemy.Stack(
     })
 
     const secrets = yield* provideSecrets(cluster, appConfig.name, appConfig)
-    const workload = yield* provideWorkload(cluster, appConfig.name, appConfig, profile, secrets)
+    const workload = yield* provideWorkload(cluster, appConfig.name, appConfig, profile, secrets, imageSource)
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
     const gateway = yield* provideGateway(cluster, namespace, appConfig, profile, workload.serviceName)
 
