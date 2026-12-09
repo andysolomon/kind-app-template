@@ -15,7 +15,8 @@ import { type StageProfile, stageProfile } from './stage-profile.ts'
 
 const config: AppConfig = { ...appConfig, name: 'demo', gatewayClassName: 'edge', appPort: 8080 }
 const live = stageProfile('live', config)
-/** What an EKS-style stage would set. Not a real stage: only `live` and `prod` have profiles. */
+const eks = stageProfile('eks', config)
+/** A profile with values no stage sets, to show the builders read the profile. */
 const testProfile: StageProfile = { gatewayClassName: 'alb', replicas: 4, strategy: 'RollingUpdate', hostname: undefined }
 
 describe('gatewayManifest', () => {
@@ -35,6 +36,20 @@ describe('gatewayManifest', () => {
         'nginx',
       )
     }
+  })
+
+  it('names class alb on eks and nginx on live, from the same builder', () => {
+    assert.equal(gatewayManifest(appConfig, stageProfile('eks', appConfig), appConfig.name).spec.gatewayClassName, 'alb')
+    assert.equal(
+      gatewayManifest(appConfig, stageProfile('live', appConfig), appConfig.name).spec.gatewayClassName,
+      'nginx',
+    )
+  })
+
+  it('differs between eks and live only in the class', () => {
+    const alb = gatewayManifest(config, eks, 'demo')
+    assert.equal(alb.spec.gatewayClassName, 'alb')
+    assert.deepEqual({ ...alb, spec: { ...alb.spec, gatewayClassName: 'edge' } }, gateway)
   })
 
   it('takes the class from a test profile, not from the app config', () => {
@@ -79,6 +94,12 @@ describe('httpRouteManifest', () => {
     assert.deepEqual(alb, route)
   })
 
+  it('is the same route on eks as on live: no hostnames, the same parent and backend', () => {
+    const alb = httpRouteManifest(config, eks, 'demo', 'demo', 'demo-svc')
+    assert.equal('hostnames' in alb.spec, false)
+    assert.deepEqual(alb, route)
+  })
+
   it("sets the profile's hostname as the only hostname when it has one", () => {
     const named = httpRouteManifest(config, { ...testProfile, hostname: 'app.example.com' }, 'demo', 'demo', 'demo-svc')
     assert.deepEqual(named.spec, { hostnames: ['app.example.com'], ...route.spec })
@@ -97,6 +118,12 @@ describe('gatewayProbeTarget', () => {
       context: 'kind-prod',
       kubeconfig: '/home/me/.kube/config',
     })
+  })
+
+  it("probes the eks connection's own context and kubeconfig, never kind-<name>", () => {
+    const context = 'arn:aws:eks:us-west-2:123456789012:cluster/demo'
+    const eksConnection = Kubernetes.KubeConfig({ path: '/home/me/.kube/config', context })
+    assert.deepEqual(gatewayProbeTarget(eksConnection, config), { context, kubeconfig: '/home/me/.kube/config' })
   })
 
   it('refuses a connection without a context', () => {
