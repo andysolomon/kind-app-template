@@ -79,8 +79,10 @@ describe('servingDeploymentManifest', () => {
   })
 
   it('takes replicas and strategy from a test profile, not from the app config', () => {
+    // RollingUpdate is autoscaled (infra/autoscale.ts), so replicas is left to the HPA.
+    assert.equal(servingDeploymentManifest(appConfig, { ...testProfile, strategy: 'Recreate' }, pod).spec.replicas, 4)
     const manifest = servingDeploymentManifest(appConfig, testProfile, pod)
-    assert.equal(manifest.spec.replicas, 4)
+    assert.equal('replicas' in manifest.spec, false)
     assert.deepEqual(manifest.spec.strategy, {
       type: 'RollingUpdate',
       rollingUpdate: { maxUnavailable: 0, maxSurge: 1 },
