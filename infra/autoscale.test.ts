@@ -19,7 +19,7 @@ function hpaFor<Namespace = string>(overrides: Partial<AppConfig>, namespace: Na
 const pod: ServingPod = {
   namespace: 'kind-app',
   labels: { 'app.kubernetes.io/name': 'kind-app' },
-  serviceAccountName: 'kind-app-image',
+  serviceAccountName: 'kind-app',
   image: 'localhost:5020/kind-app-image:abc123',
   appSecretName: undefined,
 }

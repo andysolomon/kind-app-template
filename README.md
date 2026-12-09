@@ -170,8 +170,8 @@ in the shell when deploying either. See below.
 | `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, the host port and the gateway host port bound to `127.0.0.1`. Stage `prod` does not create this. |
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. Not created on `prod` when `PROD_IMAGE` is set. |
-| `ServiceAccount` (`prod` with `PROD_IMAGE` only) | ServiceAccount `<name>` for the serving pods, with no token mounted and the optional pull secret. Without `PROD_IMAGE` the pods use the `Image` helper's `<name>-image` account. |
-| `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
+| `ServiceAccount` | ServiceAccount `<name>` for the serving pods on every stage, not the `Image` helper's `<name>-image`. No token is mounted and no Role is bound to it, so the pods hold no Kubernetes credential and cannot read Secrets. Carries the pull secret on `prod` with `PROD_IMAGE_PULL_SECRET`. |
+| `App` | The serving Deployment, on the `<name>` ServiceAccount. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
 | `HorizontalPodAutoscaler` | Only when `strategy` is `"RollingUpdate"`: CPU 50% on the serving Deployment, from `replicas` (at least 1) up to 5 or `replicas`, whichever is higher. See Autoscaling below. |
 | `PodDisruptionBudget` | Only when the replica floor is 2 or more (`replicas`, or the HPA's `minReplicas` when autoscaled): `minAvailable: floor - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
@@ -451,10 +451,10 @@ PROD_IMAGE=ghcr.io/<owner>/<app>:$sha pnpm infra:prod
 ```
 
 `infra/image-source.ts` reads `PROD_IMAGE` from the shell on stage `prod` only
-(prod never reads `.env`, and `live` ignores the variable). The plan then has a
-`ServiceAccount` and no `Image`: no Docker build, no push, no
-`docker login`. The serving Deployment keeps the same probes, securityContext
-and replicas; only its image and ServiceAccount change. Deploying again
+(prod never reads `.env`, and `live` ignores the variable). The plan then has no
+`Image`: no Docker build, no push, no `docker login`. The serving Deployment
+keeps the same ServiceAccount, probes, securityContext and replicas; only its
+image changes. Deploying again
 without `PROD_IMAGE` goes back to building and pushing to `PROD_REGISTRY`.
 
 A public package needs nothing else. A private package needs a pull secret in
@@ -662,26 +662,195 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
    kubectl --context "$EKS_KUBE_CONTEXT" -n kind-app get deploy,hpa,pdb   # 4/4, MINPODS 4 MAXPODS 5, MIN AVAILABLE 3
    ```
 
-### Delete it
+### Metrics on EKS
 
-The controller has to be running to delete the ALB, so remove the Gateway
-first and the cluster last:
+The stack adds no metrics stack to EKS: no Prometheus, Grafana or Loki, the
+same rule as on kind. The first look is still kubectl
+([Built-in signals](#built-in-signals)), with `--context "$EKS_KUBE_CONTEXT"`
+and `-n kind-app`. `kubectl top` needs metrics-server on EKS too, and
+`scripts/install-metrics-server.sh` refuses an EKS context, so install the EKS
+`metrics-server` add-on by hand if you want it
+(`aws eks create-addon --cluster-name "$CLUSTER" --region "$REGION" --addon-name metrics-server`).
+Events, `rollout status` and `logs` need nothing extra.
+
+For history (node, pod and container CPU and memory, and container logs),
+turn on CloudWatch Container Insights with the
+[`amazon-cloudwatch-observability`](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/install-CloudWatch-Observability-EKS-addon.html)
+EKS add-on. No script or package script runs it; a person does, once per
+cluster, with the exports from the ALB section above (`CLUSTER`, `REGION`,
+`ACCOUNT_ID`).
+
+The add-on's CloudWatch agent needs `CloudWatchAgentServerPolicy`. Give it
+through IRSA, the way the load balancer controller gets its policy:
+`iam.withOIDC` in `infra/eks-cluster.yaml` already set up the OIDC provider.
+The add-on also turns on Application Signals by default, which is why the
+[EKS add-on guide](https://docs.aws.amazon.com/eks/latest/userguide/workloads-add-ons-available-eks.html)
+attaches `AWSXrayWriteOnlyAccess` to the same role:
 
 ```sh
-pnpm infra:eks:down     # deletes the Gateway; the controller deletes the ALB
-# Wait until no load balancer carries this cluster's tag (empty output):
-aws resourcegroupstaggingapi get-resources --region "$REGION" \
-  --resource-type-filters elasticloadbalancing:loadbalancer \
-  --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
-  --query 'ResourceTagMappingList[].ResourceARN'
-kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system scale deployment/aws-load-balancer-controller --replicas=0
-eksctl delete cluster -f infra/eks-cluster.yaml
+eksctl create iamserviceaccount --cluster "$CLUSTER" --region "$REGION" \
+  --namespace amazon-cloudwatch --name cloudwatch-agent \
+  --role-name "${CLUSTER}-cloudwatch-agent" --role-only \
+  --attach-policy-arn arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy \
+  --attach-policy-arn arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess \
+  --approve
+aws eks create-addon --cluster-name "$CLUSTER" --region "$REGION" \
+  --addon-name amazon-cloudwatch-observability \
+  --service-account-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${CLUSTER}-cloudwatch-agent"
+aws eks describe-addon --cluster-name "$CLUSTER" --region "$REGION" \
+  --addon-name amazon-cloudwatch-observability --query addon.status   # "ACTIVE"
 ```
 
-If the cluster delete stalls on the VPC, look for security groups the
-controller left (`--filters Name=tag:elbv2.k8s.aws/cluster,Values=$CLUSTER`
-on `aws ec2 describe-security-groups`) and delete them. The
-`AWSLoadBalancerControllerIAMPolicy` survives the cluster; it doesn't bill.
+The AWS guide lists two other ways to grant the same policy:
+
+- **Node role.** Attach `CloudWatchAgentServerPolicy` to the node group's
+  instance role (`aws iam attach-role-policy --role-name <node role>
+  --policy-arn arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy`) and
+  drop `--service-account-role-arn`. Simpler, but every pod on those nodes
+  can then write to CloudWatch.
+- **EKS Pod Identity** (add-on 3.1.0 or later). Needs the
+  `eks-pod-identity-agent` add-on first; pass
+  `--pod-identity-associations serviceAccount=cloudwatch-agent,roleArn=<role ARN>`
+  to `create-addon` instead of `--service-account-role-arn`.
+
+The metrics show up in the CloudWatch console under Container Insights after
+a few minutes. A status stuck at `CREATING` or `DEGRADED` usually means the
+agent's IAM is missing. Container Insights metrics and the logs it ingests
+and stores bill by usage in CloudWatch, on top of the cluster. The add-on ships container
+logs with Fluent Bit by default; to keep metrics only, add
+`--configuration-values '{ "containerLogs": { "enabled": false } }'` to
+`create-addon`. Its log groups (`/aws/containerinsights/$CLUSTER/...`)
+outlive the cluster; step 6 of "Delete it" removes them.
+
+### Delete it
+
+The EKS control plane, the nodes, the ALB, EBS volumes and CloudWatch logs
+each bill on their own. Some of them were created by controllers inside the
+cluster (the ALB by the load balancer controller, Postgres volumes by the EBS
+CSI driver), not by eksctl, so those controllers have to delete them while
+they still run. Delete from the app outwards, and check by cluster tag at the
+end. No script runs any of this. Use the exports from the ALB section
+(`CLUSTER`, `REGION`, `EKS_KUBE_CONTEXT`); every `kubectl` call passes
+`--context`, so a leftover kind context can't take the deletes.
+
+1. **Save what dies with the cluster.** The Sealed Secrets controller's
+   private key is a Secret in `kube-system` on this cluster.
+   `eksctl delete cluster` deletes it, and every SealedSecret sealed for this
+   cluster can never be decrypted again, even from git. If you want to reuse
+   those sealed files, back the key up first. The file is a plaintext private
+   key: keep it outside the repo and never commit it.
+
+   ```sh
+   (umask 077 && kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system get secret \
+     -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml \
+     > ~/sealed-secrets-key-"$CLUSTER".yaml)
+   ```
+
+   To reuse it, apply that file to the new cluster's `kube-system` and
+   restart the controller (`kubectl --context <new context> -n kube-system
+   delete pod -l name=sealed-secrets-controller`). Otherwise re-seal from the source values,
+   as for a recreated kind cluster ([Sealed Secrets](#sealed-secrets)).
+
+   With `postgres: true`, the data is on an EBS volume behind PVC
+   `postgres-1`, and there are no backups. Dump what you need now.
+
+2. **Stop Argo CD, if you installed it.** `selfHeal: true` puts back what you
+   delete while the Application still syncs. Delete the Application first;
+   its finalizer deletes what it synced:
+
+   ```sh
+   kubectl --context "$EKS_KUBE_CONTEXT" delete -f infra/argocd-application.yaml
+   kubectl --context "$EKS_KUBE_CONTEXT" -n argocd get application   # No resources found
+   ```
+
+3. **Delete the app stack.** `pnpm infra:eks:down` (`alchemy destroy --stage
+   eks`) deletes the app's objects: the Gateway, HTTPRoute, Deployment and,
+   with `postgres: true`, the CNPG `Cluster` and its PVC. It leaves the
+   cluster, the controller and `kube-system` alone. Keep the load balancer
+   controller and the EBS CSI driver running; they delete the ALB and the
+   volume.
+
+   ```sh
+   pnpm infra:eks:down
+   kubectl --context "$EKS_KUBE_CONTEXT" get gateway -A   # no kind-app Gateway (it may sit Terminating briefly)
+   kubectl --context "$EKS_KUBE_CONTEXT" get pv           # no postgres-1 claim left
+   ```
+
+   A PV whose RECLAIM POLICY is `Delete` takes its EBS volume with it once
+   the PVC is gone. One with `Retain` stays, and so does its volume: that is
+   the point of `Retain`. Delete the PV (`kubectl delete pv <name>`) and then
+   the volume yourself (step 6) when you no longer want the data.
+
+4. **Wait for the ALB to go.** The controller takes a minute or two to
+   remove the ALB and its target groups, and the Gateway's absence in
+   kubectl doesn't prove AWS is done. Read it from AWS by the tag the
+   controller puts on everything it creates, not by name (the ALB's name is a
+   truncated hash). Repeat until the output is empty, then stop the
+   controller so it can't create anything during the delete:
+
+   ```sh
+   aws resourcegroupstaggingapi get-resources --region "$REGION" \
+     --resource-type-filters elasticloadbalancing:loadbalancer elasticloadbalancing:targetgroup \
+     --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
+     --query 'ResourceTagMappingList[].ResourceARN'
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system scale deployment/aws-load-balancer-controller --replicas=0
+   ```
+
+5. **Delete the cluster.** It reads the name and region from the file and
+   runs for several minutes. It removes what eksctl created: the control
+   plane, the node group, the VPC, its add-ons and the IAM service accounts
+   it made.
+
+   ```sh
+   eksctl delete cluster -f infra/eks-cluster.yaml
+   eksctl get cluster --region "$REGION"   # No clusters found
+   ```
+
+   If it stalls on the VPC, look for security groups the controller left
+   and delete them, then run the delete again:
+
+   ```sh
+   aws ec2 describe-security-groups --region "$REGION" \
+     --filters "Name=tag:elbv2.k8s.aws/cluster,Values=$CLUSTER" --query 'SecurityGroups[].GroupId'
+   aws ec2 delete-security-group --region "$REGION" --group-id <id>
+   ```
+
+6. **Check for leftovers by cluster tag.** Each command should print `[]`:
+
+   ```sh
+   # Load balancers and target groups the controller left.
+   aws resourcegroupstaggingapi get-resources --region "$REGION" \
+     --resource-type-filters elasticloadbalancing:loadbalancer elasticloadbalancing:targetgroup \
+     --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
+     --query 'ResourceTagMappingList[].ResourceARN'
+   # EBS volumes no instance holds: Retain PVs, or a delete that ran after the driver was gone.
+   # The EBS CSI driver tags every volume it creates ebs.csi.aws.com/cluster=true. That tag
+   # doesn't name the cluster, so check each volume's CSIVolumeName (the PV name) before deleting.
+   aws ec2 describe-volumes --region "$REGION" \
+     --filters Name=tag:ebs.csi.aws.com/cluster,Values=true Name=status,Values=available \
+     --query 'Volumes[].[VolumeId, Tags[?Key==`CSIVolumeName`].Value | [0]]'
+   # Only if the driver runs with a cluster id (the add-on's controller.k8sTagClusterId):
+   aws ec2 describe-volumes --region "$REGION" \
+     --filters "Name=tag:kubernetes.io/cluster/$CLUSTER,Values=owned" Name=status,Values=available \
+     --query 'Volumes[].VolumeId'
+   # Container Insights log groups, if you turned it on.
+   aws logs describe-log-groups --region "$REGION" \
+     --log-group-name-prefix "/aws/containerinsights/$CLUSTER/" --query 'logGroups[].logGroupName'
+   ```
+
+   Delete what they print:
+
+   ```sh
+   aws elbv2 delete-load-balancer --region "$REGION" --load-balancer-arn <arn>
+   aws elbv2 delete-target-group --region "$REGION" --target-group-arn <arn>
+   aws ec2 delete-volume --region "$REGION" --volume-id <id>
+   aws logs delete-log-group --region "$REGION" --log-group-name <name>
+   ```
+
+The `AWSLoadBalancerControllerIAMPolicy` is account-level and survives the
+cluster. An unused policy doesn't bill; delete it only if you won't stand the
+cluster up again. Remove the stale context with
+`kubectl config delete-context "$EKS_KUBE_CONTEXT"`.
 
 ### Known gaps on `eks`
 
