@@ -139,3 +139,20 @@ describe('PodDisruptionBudget with an HPA', () => {
     assert.equal(podDisruptionBudget(config, { replicas: replicaFloor(profile) }, 'kind-app')?.spec.minAvailable, 2)
   })
 })
+
+describe('the eks profile (4 replicas, RollingUpdate)', () => {
+  const profile = stageProfile('eks', appConfig)
+
+  it('autoscales from 4 to 5 pods at 50% CPU, for the template app config', () => {
+    const hpa = horizontalPodAutoscaler(appConfig, profile, 'kind-app')
+    assert.equal(hpa?.spec.minReplicas, 4)
+    assert.equal(hpa?.spec.maxReplicas, 5)
+    assert.equal(hpa?.spec.metrics[0].resource.target.averageUtilization, 50)
+  })
+
+  it('leaves the replica count to the HPA and keeps 3 of the 4 floor pods through a drain', () => {
+    assert.equal('replicas' in servingDeploymentManifest(appConfig, profile, pod).spec, false)
+    assert.equal(replicaFloor(profile), 4)
+    assert.equal(podDisruptionBudget(appConfig, { replicas: replicaFloor(profile) }, 'kind-app')?.spec.minAvailable, 3)
+  })
+})

@@ -158,8 +158,10 @@ token, the stack creates no Secret.
 mounted into cloudflared, not into the app. Do not also list it in
 `secretKeys` unless the app itself needs the token.
 
-The `prod` stage does not load `.env`. Export `CLOUDFLARE_TUNNEL_TOKEN` in the
-shell when `publish` is `named`. See below.
+The `prod` and `eks` stages do not load `.env` (`usesLocalEnv` in
+`infra/env.ts`), so nothing in a local `.env` reaches a shared or remote
+cluster. Export `CLOUDFLARE_TUNNEL_TOKEN`, and any `secretKeys` the app needs,
+in the shell when deploying either. See below.
 
 ## What the stack creates
 
@@ -220,13 +222,26 @@ waits out the default 5-minute stabilization window.
 
 `infra/stage-profile.ts` holds the values that differ per stage: the Gateway
 class, the serving Deployment's replicas and rollout strategy, and the
-HTTPRoute hostname. The Gateway and the `App` Deployment read them from the
-profile, not from `app.config.ts` directly. `live` and `prod` both take the
-class, `replicas` and `strategy` from `app.config.ts` and set no hostname.
-`eks` takes `replicas` and `strategy` the same way, sets no hostname, and
-always names class `alb` (see EKS below), so the same Gateway and HTTPRoute
-builders produce an ALB there. Any other stage name fails the deploy before a
-cluster is touched.
+HTTPRoute hostname, and the Postgres StorageClass. The Gateway, the `App`
+Deployment and the Postgres `Cluster` read them from the profile, not from
+`app.config.ts` directly. `live` and `prod` both take the class, `replicas`
+and `strategy` from `app.config.ts`, set no hostname and name no StorageClass.
+
+`eks` is fem-kubernetes' EKS overlay as one record, and takes none of these
+from `app.config.ts`:
+
+| Value | `live` / `prod` | `eks` | fem patch |
+| --- | --- | --- | --- |
+| Gateway class | `gatewayClassName` (`nginx`) | `alb` | `gateway-class-alb.yaml` |
+| Replicas | `replicas` (1) | 4 | `replicas-4.yaml` |
+| Strategy | `strategy` (`Recreate`) | `RollingUpdate` | (fem's base is already rolling) |
+| HTTPRoute hostname | none | none | `httproute-path-only.yaml` |
+| Postgres StorageClass | none (cluster default) | `gp3` | `storageclass-gp3.yaml` |
+
+So the same builders produce an ALB, four rolling pods and gp3 volumes there
+(see EKS below). A single-writer app (`Recreate`, one replica) still gets four
+pods on `eks`; don't deploy one there. Any other stage name fails the deploy
+before a cluster is touched.
 
 The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
@@ -504,10 +519,11 @@ Prod's own check is unchanged: it still accepts only
 
 ### The ALB door on EKS
 
-Stage `eks` has a profile (`infra/stage-profile.ts`): the Gateway names class
-`alb`, and `replicas` and `strategy` come from `app.config.ts`. Nothing in the
-stack installs the controller behind that class. Do it once per cluster, in
-this order, then deploy.
+Stage `eks` has a profile (`infra/stage-profile.ts`, see Stage profiles): the
+Gateway names class `alb`, the `App` Deployment runs 4 replicas with
+`RollingUpdate`, and the Postgres `Cluster` asks for StorageClass `gp3`.
+Nothing in the stack installs the controller behind that class or the driver
+behind that StorageClass. Do it once per cluster, in this order, then deploy.
 
 > **The ALB bills by the hour**, on top of the EKS control plane and the two
 > nodes, from the moment the Gateway is Programmed until it is deleted. It is
@@ -600,7 +616,32 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
    kubectl --context "$EKS_KUBE_CONTEXT" get gatewayclass alb   # ACCEPTED True
    ```
 
-6. **Deploy.** The CRDs are already there, so the first deploy applies the
+6. **EBS CSI driver and StorageClass `gp3`.** The Postgres `Cluster` asks
+   for `gp3`. EKS's own `gp2` class uses the old in-tree provisioner, so
+   install the `aws-ebs-csi-driver` add-on with an IAM role for its
+   controller, then apply `infra/eks-storageclass.yaml` (provisioner
+   `ebs.csi.aws.com`, `volumeBindingMode: WaitForFirstConsumer`, so the
+   volume is created in the zone the Postgres pod lands in). The class is
+   cluster-scoped and marked default, and the stack does not apply it.
+   Skip this step only if `postgres` is `false`:
+
+   ```sh
+   eksctl create iamserviceaccount --cluster "$CLUSTER" --region "$REGION" \
+     --namespace kube-system --name ebs-csi-controller-sa \
+     --role-name "AmazonEKS_EBS_CSI_DriverRole_${CLUSTER}" --role-only \
+     --attach-policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy --approve
+   eksctl create addon --cluster "$CLUSTER" --region "$REGION" --name aws-ebs-csi-driver \
+     --service-account-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/AmazonEKS_EBS_CSI_DriverRole_${CLUSTER}"
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system rollout status deployment/ebs-csi-controller
+   kubectl --context "$EKS_KUBE_CONTEXT" apply -f infra/eks-storageclass.yaml
+   kubectl --context "$EKS_KUBE_CONTEXT" get storageclass gp3   # PROVISIONER ebs.csi.aws.com, WaitForFirstConsumer
+   ```
+
+   With `postgres: true` the CNPG operator also has to be on the cluster
+   (see Known gaps). Once it is, PVC `postgres-1` shows `STORAGECLASS gp3`.
+   The EBS volume bills per GB-month until the PVC is deleted.
+
+7. **Deploy.** The CRDs are already there, so the first deploy applies the
    Gateway and HTTPRoute. The controller then creates the ALB, which takes a
    few minutes to get a DNS name:
 
@@ -609,6 +650,16 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
    kubectl --context "$EKS_KUBE_CONTEXT" -n kind-app get gateway kind-app \
      -o jsonpath='{.status.addresses[0].value}'
    curl -fsS "http://<that address>/healthz"
+   ```
+
+   The deploy output has no `local` or `gateway` URL on `eks`; those are
+   kind loopback ports. With the profile's 4 replicas and `RollingUpdate`,
+   the stack also applies an HPA from 4 to 5 pods at 50% CPU (`minReplicas`
+   is the replica count, `maxReplicas` stays 5) and a PodDisruptionBudget
+   with `minAvailable: 3`, so a node drain evicts one pod at a time:
+
+   ```sh
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kind-app get deploy,hpa,pdb   # 4/4, MINPODS 4 MAXPODS 5, MIN AVAILABLE 3
    ```
 
 ### Delete it
@@ -634,14 +685,11 @@ on `aws ec2 describe-security-groups`) and delete them. The
 
 ### Known gaps on `eks`
 
-The profile resolves, so `pnpm infra:eks` now runs the whole stack against the
-guarded EKS context. Everything it applies goes to that context, but some of
-it was written for kind. A later story (W-000021) owns the EKS overlay:
+`pnpm infra:eks` runs the whole stack against the guarded EKS context with
+the profile above, reads no `.env`, prints no loopback URLs, and puts
+Postgres on `gp3`. Everything it applies goes to that context, but some of it
+was still written for kind:
 
-- **Printed URLs.** The deploy output's `local` and `gateway` are
-  `http://127.0.0.1:...` addresses: `infra/alchemy.run.ts` treats every stage
-  but `prod` as kind. Nothing listens there for `eks`. Use the Gateway's
-  address (step 6).
 - **NodePort Service.** `<name>-nodeport` with the pinned `nodePort` is
   applied on EKS too. Nothing maps it to loopback there, and eksctl's
   default security groups don't open node ports to the internet, so it is
@@ -650,16 +698,16 @@ it was written for kind. A later story (W-000021) owns the EKS overlay:
   warns and says to run `scripts/install-nginx-gateway.sh`. On `eks`, follow
   steps 3-5 instead. The CRD check itself reads the eks connection's context
   and kubeconfig, not `kind-<name>`.
-- **`.env`.** Stage `eks` loads `.env` like `live` (only `prod` skips it), so
-  keys listed in `secretKeys` are copied into a Secret on the EKS cluster.
 - **Image pulls.** The image is pushed to `EKS_REGISTRY` (default
   `ghcr.io/andysolomon`) for `EKS_ARCHITECTURE`. The stack adds no
   `imagePullSecret`, so the package must be public or the nodes must have
   pull access.
-- **Storage.** The opt-in Postgres claims a volume from the cluster's default
-  StorageClass. EKS needs the EBS CSI driver and a gp3 class first (W-000021).
 - **Installers.** `scripts/install-*.sh` (NGF, metrics-server, CNPG, Sealed
   Secrets, Argo CD) accept only `live` and `prod` and refuse an EKS context.
+  With `postgres: true` the CNPG operator has to be installed on EKS by hand
+  first, or the deploy fails on the unknown `Cluster` kind. Without
+  metrics-server the HPA holds the 4-pod floor but shows `<unknown>/50%` and
+  never scales to 5.
 - **HTTP only.** The Gateway has one HTTP listener on port 80. There is no
   HTTPS listener or ACM certificate.
 
@@ -737,7 +785,9 @@ app namespace (`infra/postgres.ts`): one instance, a 1Gi PVC, database
 `appdb` owned by `appuser`. The spec names no password. The operator
 generates one and writes it to Secret `postgres-app` in the same namespace.
 The default is `false`, and the stack applies nothing for Postgres. The app
-Deployment does not read that Secret yet.
+Deployment does not read that Secret yet. On kind the `Cluster` names no
+StorageClass, so the PVC gets the cluster default (`standard`). On `eks` it
+asks for `gp3` (`spec.storage.storageClass`), which the EKS runbook creates.
 
 The `Cluster` kind comes from the operator, so install it first, once per
 cluster. `pnpm infra:up` and `pnpm infra:prod` never run this:

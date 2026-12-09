@@ -67,7 +67,13 @@ const templateDeployment = {
 }
 
 /** What an EKS-style stage would set. Not a real stage: only `live` and `prod` have profiles. */
-const testProfile: StageProfile = { gatewayClassName: 'alb', replicas: 4, strategy: 'RollingUpdate', hostname: undefined }
+const testProfile: StageProfile = {
+  gatewayClassName: 'alb',
+  replicas: 4,
+  strategy: 'RollingUpdate',
+  hostname: undefined,
+  storageClassName: undefined,
+}
 
 describe('servingDeploymentManifest', () => {
   it('is unchanged on live and prod, key order included', () => {
