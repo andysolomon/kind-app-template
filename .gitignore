@@ -7,3 +7,6 @@ infra/.alchemy
 .env.*
 !.env.example
 .DS_Store
+# Plaintext Secret input for kubeseal (README, "Sealed Secrets"). The sealed
+# output, *.sealed.yaml, is meant to be committed.
+*.plaintext.yaml
