@@ -189,3 +189,69 @@ The context has to be in the kubeconfig Alchemy will read: the first path in
 `$KUBECONFIG`, or `~/.kube/config` when that variable is unset. A missing file
 or a missing context fails the deploy. Prod does not fall back to another
 context and does not create the cluster.
+
+## Sealed Secrets
+
+For a non-token secret that has to live in git, commit a SealedSecret: the
+value encrypted to one cluster's key. Only the controller on that cluster can
+turn it back into a Secret. `.env` and `infra/secrets.ts` stay the way the
+stack loads `secretKeys` and the tunnel token; those Secrets, and the CNPG
+ones, are not sealed.
+
+Install the controller once per cluster. The script applies the pinned
+[v0.41.2](https://github.com/bitnami-labs/sealed-secrets/releases/tag/v0.41.2)
+`controller.yaml` (checked against its sha256) into `kube-system` and waits
+for the rollout. It passes `--context` to every kubectl call and never uses
+the current context.
+
+```sh
+scripts/install-sealed-secrets.sh --stage prod   # kind-${PROD_KIND_CLUSTER:-prod} only
+scripts/install-sealed-secrets.sh                # this app's live cluster (KUBE_CONTEXT in scripts/app.env)
+```
+
+`--stage prod` follows the deploy's rule: the context is
+`kind-<PROD_KIND_CLUSTER>`, and a different `PROD_KUBE_CONTEXT` or
+`--context` (`kind-readaloud`, `kind-miniplan`, anything else) exits 1 before
+anything is downloaded or applied. A missing context also exits 1; the script
+does not create a cluster.
+
+Seal with [`kubeseal`](https://github.com/bitnami-labs/sealed-secrets/releases/tag/v0.41.2)
+0.41.2, the controller's version. The plaintext goes in a
+`*.plaintext.yaml` file, which `.gitignore` ignores; the `*.sealed.yaml`
+output is not ignored and is the only file you commit.
+
+```sh
+mkdir -p secrets/kind-prod
+(umask 077 && kubectl create secret generic kind-app-sealed -n kind-app \
+  --from-file=API_KEY=/path/outside/the/repo --dry-run=client -o yaml \
+  > secrets/kind-prod/kind-app-sealed.plaintext.yaml)
+kubeseal --context kind-prod --controller-namespace kube-system \
+  --controller-name sealed-secrets-controller --format yaml \
+  < secrets/kind-prod/kind-app-sealed.plaintext.yaml \
+  > secrets/kind-prod/kind-app-sealed.sealed.yaml
+rm secrets/kind-prod/kind-app-sealed.plaintext.yaml
+
+kubectl --context kind-prod apply -f secrets/kind-prod/kind-app-sealed.sealed.yaml
+kubectl --context kind-prod -n kind-app get secret kind-app-sealed
+git check-ignore -v secrets/kind-prod/kind-app-sealed.sealed.yaml   # prints nothing: not ignored
+git add secrets/kind-prod/kind-app-sealed.sealed.yaml
+```
+
+`--from-literal=KEY=value` works too, but the value lands in shell history.
+Use a name other than `<app>-env` and `<app>-tunnel`, which the stack owns.
+The stack does not apply sealed files or mount this Secret into the app;
+apply it with kubectl as above.
+
+- **Per cluster.** A SealedSecret decrypts only on the cluster whose key
+  sealed it. The live cluster, the shared prod cluster, and an EKS cluster
+  each seal their own copy from the same plaintext, so keep one directory per
+  context. Do not copy a sealed file to another cluster.
+- **Bound to name and namespace.** kubeseal's default (strict) scope ties the
+  ciphertext to `metadata.name` and `metadata.namespace`. Renaming or moving
+  the Secret needs a new seal.
+- **The key dies with the cluster.** The controller keeps its private key as
+  a Secret in `kube-system` on that cluster. `kind delete cluster` deletes it,
+  and every sealed file for that cluster can no longer be decrypted. After
+  recreating the cluster, install the controller again and re-seal from the
+  source values. A backup of that key is a plaintext private key: it never
+  goes in git.
