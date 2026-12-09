@@ -122,7 +122,7 @@ function podSecurity(): Record<string, unknown> {
   }
 }
 
-function rollout(config: AppConfig): Record<string, unknown> {
+export function rollout(config: AppConfig): Record<string, unknown> {
   if (config.strategy === 'Recreate') return { type: 'Recreate' }
   return { type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
 }
