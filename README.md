@@ -4,8 +4,8 @@ A local Kubernetes app, described only in Alchemy, and a small Node server you
 can replace. Stage `live` is one [kind](https://kind.sigs.k8s.io/) cluster for
 this app, with its port bound to loopback. Stage `prod` does not create a
 cluster: it deploys into one shared kind cluster. NGINX Gateway Fabric gives
-`live` a second loopback port for Gateway routes. A Cloudflare tunnel or
-Tailscale is optional.
+`live` a second loopback port, where a Gateway and an HTTPRoute reach the same
+app. A Cloudflare tunnel or Tailscale is optional.
 
 ```
 apps/server     Node HTTP server. /healthz, /readyz, and a status page.
@@ -45,7 +45,7 @@ pnpm typecheck
 pnpm build && pnpm start
 
 pnpm infra:plan   # what would change
-pnpm infra:up     # create or update the cluster, install NGINX Gateway Fabric, print the address
+pnpm infra:up     # create or update the cluster, install NGINX Gateway Fabric, apply the Gateway, print the address
 pnpm infra:down   # delete the per-app live cluster too
 pnpm infra:prod   # deploy into the shared kind cluster (does not create one)
 pnpm url          # print the address again
@@ -54,7 +54,7 @@ pnpm smoke -- https://the-tunnel.example
 ```
 
 After `infra:up` the process is at http://127.0.0.1:4200 (node port 30200, registry 5020).
-The gateway data plane is at http://127.0.0.1:4280 (gateway node port 30280).
+The same app answers through the Gateway at http://127.0.0.1:4280 (gateway node port 30280).
 
 `infra:up` creates a kind cluster for this app alone. On a machine that already
 runs other kind clusters, that is another node container. Prefer the shared
@@ -93,19 +93,44 @@ Port 443 is reserved for T3 Code. The script refuses it.
 The NGINX Gateway Fabric (NGF) data plane is a fourth door, next to the
 loopback NodePort, the tunnel, and Tailscale. It does not replace them.
 
-`pnpm infra:up` runs `scripts/install-nginx-gateway.sh live` after the deploy.
-That script installs NGF v2.6.3 into the per-app cluster only (context
-`kind-<name>`, always passed with `--context`): the Gateway API CRDs from the
-NGF `v2.6.3` ref, NGF's CRDs, and the NodePort deploy. It then pins the data
-plane's listener port 80 to `gatewayNodePort` through the class's
-`NginxProxy` (`nginx-gateway-proxy-config`) and applies a Gateway with no
-routes in the app namespace. kind maps that node port to `127.0.0.1` on
-`gatewayHostPort`, so before any route exists NGINX answers 404:
+`infra/gateway.ts` applies a Gateway `<name>/<name>` of class
+`gatewayClassName` with one HTTP listener on port 80, and an HTTPRoute that
+parents it and sends every path to the app Service on `appPort`. The route
+has no hostnames, so any Host matches.
+
+`scripts/install-nginx-gateway.sh live` installs what the Gateway needs into
+the per-app cluster only (context `kind-<name>`, always passed with
+`--context`): the Gateway API CRDs from the NGF `v2.6.3` ref, NGF's CRDs, and
+the NodePort deploy. It pins the data plane's listener port 80 to
+`gatewayNodePort` through the class's `NginxProxy`
+(`nginx-gateway-proxy-config`). kind maps that node port to `127.0.0.1` on
+`gatewayHostPort`.
+
+The cluster and the Gateway come from the same Alchemy stack, and the Gateway
+can't be applied before its CRDs exist. The stack checks for the Gateway and
+HTTPRoute CRDs with `kubectl` before it adds either object, and skips both
+until they are there. `pnpm infra:up` therefore runs:
+
+1. `alchemy deploy`: the cluster and the app. A fresh cluster has no CRDs yet,
+   so no Gateway.
+2. `scripts/install-nginx-gateway.sh live`: CRDs, NGF, and the node port pin.
+3. `alchemy deploy` again: the Gateway and HTTPRoute. On a cluster that
+   already had the CRDs, step 1 applied them and this deploy changes nothing.
+4. `scripts/install-nginx-gateway.sh wait`: waits for the Gateway to be
+   Programmed and the route Accepted, and checks the node port. It applies
+   nothing.
 
 ```sh
-kubectl --context kind-kind-app get gatewayclass nginx            # ACCEPTED True
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4280/   # 404
+kubectl --context kind-kind-app -n kind-app get gateway,httproute   # PROGRAMMED True
+curl -fsS http://127.0.0.1:4280/healthz
 ```
+
+A cluster set up before `infra/gateway.ts` already has a Gateway with the same
+name, applied by the installer with client-side `kubectl apply`. The stack
+takes it over with a forced server-side apply, so there is still one Gateway
+and one data plane on `gatewayNodePort`. Step 2 then drops kubectl's field
+ownership and its last-applied annotation from that Gateway, so a field
+removed from `infra/gateway.ts` is removed from the cluster.
 
 Set `gatewayClassName`, `gatewayHostPort`, and `gatewayNodePort` in
 `infra/app.config.ts`. `gatewayNodePort` has to be 30000-32767, like
@@ -139,7 +164,8 @@ shell when `publish` is `named`. See below.
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
-| `Service` / `NodePort` | ClusterIP for the tunnel, and a NodePort. On `live`, kind maps that node port to loopback. |
+| `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
+| `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh`). One HTTP listener on port 80, and a route with no hostnames to the app Service. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
 | `Postgres` | Only when `postgres` is true: the CloudNativePG `Cluster` `postgres`. Needs the operator (see Postgres below). |
 
@@ -150,6 +176,59 @@ and switch to `"RollingUpdate"`.
 The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
 editing the stack does not rebuild the image.
+
+## Recovering from a bad image
+
+`RollingUpdate` here is always `maxUnavailable: 0` and `maxSurge: 1`
+(`rollout()` in `infra/workload.ts`, tested in `infra/workload.test.ts`). The
+Deployment starts one new pod and removes an old one only after the new pod
+passes `/readyz`. A bad image never gets Ready, so the rollout stalls there and
+the old pods keep serving:
+
+```sh
+kubectl --context kind-kind-app -n kind-app rollout status deployment/kind-app --timeout=60s
+# Waiting for deployment "kind-app" rollout to finish: 1 old replicas are pending termination...
+kubectl --context kind-kind-app -n kind-app get pods   # old pod 1/1 Running, new pod 0/1
+```
+
+Undo it on the serving Deployment, which is named after the app:
+
+```sh
+kubectl --context <ctx> -n <ns> rollout undo deployment/<app>
+kubectl --context <ctx> -n <ns> rollout status deployment/<app>
+```
+
+Not on `deployment/<app>-image`. That one is the image publisher, scaled to
+zero, and it serves nothing, so undoing it changes no running pod. CI does not
+roll anything back either. On `prod`, `<ctx>` is `kind-prod` (or
+`kind-<PROD_KIND_CLUSTER>`). The undo is a kubectl change that Alchemy does
+not know about, so fix or revert the code before the next `pnpm infra:up` or
+`pnpm infra:prod`.
+
+Single-writer apps (in-memory rooms, one SQLite file) stay on `Recreate`. A
+rolling update would run the old and new pod side by side, two writers on the
+same state. `Recreate` stops the old pod first, so a bad image means downtime
+until the undo, not a stalled rollout with the old pod still serving.
+
+## CI image
+
+Each push to the default branch runs the `image` job in
+`.github/workflows/ci.yml` after the tests pass. It builds `Dockerfile` for
+`linux/amd64` and `linux/arm64` and pushes one tag,
+`ghcr.io/<owner>/kind-app:<full commit sha>`, with no `latest`. The name is
+`APP_NAME` from `scripts/app.env`, so `pnpm init:app -- --name` renames the
+image too, and the owner is lowercased. Pull requests do not build or push.
+
+```sh
+docker buildx imagetools inspect ghcr.io/<owner>/kind-app:<sha>   # both platforms
+```
+
+The first push creates the package under the owner's GitHub Packages. Its
+visibility (public or private) is set in that package's settings on GitHub,
+not in this repo. A cluster can pull a public package with no credentials. A
+private package needs an `imagePullSecret` for `ghcr.io` in the app namespace
+before a cluster can pull it. The kind deploy does not use this image yet; it
+still builds its own.
 
 ## Shared prod cluster
 
@@ -207,9 +286,18 @@ anything, it runs the same check as `pnpm infra:prod` (`infra/prod-cluster.ts`):
 the context must be exactly `kind-${PROD_KIND_CLUSTER:-prod}` and must be in
 the kubeconfig Alchemy reads. `PROD_KUBE_CONTEXT=kind-miniplan` or any other
 context exits non-zero. On prod it installs the CRDs and the controller and
-waits for class `nginx` to be Accepted. It pins no node port and applies no
-Gateway: the shared cluster has no `extraPortMappings`, and one class-wide pin
-would collide between apps.
+waits for class `nginx` to be Accepted. It pins no node port: the shared
+cluster has no `extraPortMappings`, and one class-wide pin would collide
+between apps.
+
+`pnpm infra:prod` applies the app's Gateway and HTTPRoute into its namespace
+only after that installer has run on the shared cluster. Until then the stack
+finds no Gateway API CRDs on `kind-prod` and deploys the app without them. The
+check uses the same guarded context and kubeconfig as the deploy. With no pin,
+each Gateway's data-plane Service gets whatever node port Kubernetes assigns,
+and no host port reaches it. Use `kubectl --context kind-prod -n <name>
+port-forward svc/<name>-nginx 8080:80` (NGF names the data plane
+`<gateway>-nginx`) or the tunnel.
 
 Images are built on the machine that runs the deploy and pushed to
 `PROD_REGISTRY` (default `ghcr.io/andysolomon`), not to the per-app kind
