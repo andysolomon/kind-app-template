@@ -48,6 +48,15 @@ describe("plannedObjects with deploy: 'alchemy' (the default)", () => {
     )
   })
 
+  it('adds only the ExternalSecret when externalSecrets is on, and nothing with it off', () => {
+    const keys: Partial<AppConfig> = { deploy: 'alchemy', secretKeys: ['API_KEY'] }
+    assert.ok(!plan(keys).includes('ExternalSecret'))
+    assert.deepEqual(
+      plan({ ...keys, externalSecrets: { store: 'platform-infisical' } }),
+      sorted(['Namespace', 'Image', 'ServiceAccount', 'App', 'Service', 'NodePort', 'Gateway', 'HTTPRoute', 'ExternalSecret']),
+    )
+  })
+
   it('runs an external image on prod under its own ServiceAccount, without the publisher', () => {
     const objects = plan({ deploy: 'alchemy' }, 'prod', external)
     assert.ok(objects.includes('ServiceAccount'))
@@ -96,6 +105,16 @@ describe("plannedObjects with deploy: 'argocd'", () => {
       [...argocd].filter((object) => !alchemy.has(object)),
       [],
     )
+  })
+
+  it('keeps the ExternalSecret on Alchemy when externalSecrets is on, and plans none when it is off', () => {
+    const keys: Partial<AppConfig> = { deploy: 'argocd', secretKeys: ['API_KEY'] }
+    assert.ok(!plan(keys).includes('ExternalSecret'))
+    assert.deepEqual(
+      plan({ ...keys, externalSecrets: { store: 'platform-infisical' } }),
+      sorted(['Namespace', 'ServiceAccount', 'Service', 'NodePort', 'ExternalSecret']),
+    )
+    assert.ok(!ARGOCD_OWNED.includes('ExternalSecret'))
   })
 
   it('refuses PROD_IMAGE, because the image is pinned in git', () => {

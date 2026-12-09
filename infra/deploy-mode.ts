@@ -1,6 +1,7 @@
 import type { AppConfig } from './app.config.ts'
 import { horizontalPodAutoscaler, replicaFloor } from './autoscale.ts'
 import { podDisruptionBudget } from './disruption.ts'
+import { externalSecretPlanned } from './external-secret.ts'
 import type { ImageSource } from './image-source.ts'
 import type { StageProfile } from './stage-profile.ts'
 
@@ -23,14 +24,16 @@ import type { StageProfile } from './stage-profile.ts'
  *   - the NodePort and the tunnel, so loopback needs no git round trip and the
  *     tunnel token never goes to git. They are outside the Application path,
  *     so Argo's prune cannot delete them;
- *   - secrets and Postgres.
+ *   - secrets (including the ExternalSecret) and Postgres.
  * No image is built (`Image` is absent): the pods run the CI image pinned in
  * infra/argocd/source.json.
  *
  * `Gateway`/`HTTPRoute` here means "wanted". infra/gateway.ts still skips them
- * until the Gateway API CRDs exist. `AppSecret` and `TunnelSecret` are left
- * out: infra/secrets.ts plans them from what `.env` holds, the same way in
- * both modes.
+ * until the Gateway API CRDs exist. `ExternalSecret` (infra/external-secret.ts)
+ * is planned in both modes when `externalSecrets` is on; it is never in the
+ * Application path, like the other secrets. `AppSecret` and `TunnelSecret`
+ * are left out: infra/secrets.ts plans them from what `.env` holds, the same
+ * way in both modes (no `AppSecret` while ESO writes that Secret).
  */
 
 export const APP_OBJECTS = [
@@ -47,6 +50,7 @@ export const APP_OBJECTS = [
   'HorizontalPodAutoscaler',
   'PodDisruptionBudget',
   'Postgres',
+  'ExternalSecret',
 ] as const
 export type AppObject = (typeof APP_OBJECTS)[number]
 
@@ -76,6 +80,7 @@ export function plannedObjects(
     planned.add('TunnelMetrics')
   }
   if (config.postgres) planned.add('Postgres')
+  if (externalSecretPlanned(config)) planned.add('ExternalSecret')
 
   // The serving ServiceAccount is Alchemy's in both modes (infra/workload.ts).
   planned.add('ServiceAccount')
