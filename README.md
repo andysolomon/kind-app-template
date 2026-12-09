@@ -167,20 +167,54 @@ shell when `publish` is `named`. See below.
 | --- | --- |
 | `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, the host port and the gateway host port bound to `127.0.0.1`. Stage `prod` does not create this. |
 | `Namespace` | The app name |
-| `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
-| `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
-| `PodDisruptionBudget` | Only when `replicas` is 2 or more: `minAvailable: replicas - 1` on the serving pods, so a node drain evicts one pod at a time. |
+| `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. Not created on `prod` when `PROD_IMAGE` is set. |
+| `ServiceAccount` (`prod` with `PROD_IMAGE` only) | ServiceAccount `<name>` for the serving pods, with no token mounted and the optional pull secret. Without `PROD_IMAGE` the pods use the `Image` helper's `<name>-image` account. |
+| `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
+| `HorizontalPodAutoscaler` | Only when `strategy` is `"RollingUpdate"`: CPU 50% on the serving Deployment, from `replicas` (at least 1) up to 5 or `replicas`, whichever is higher. See Autoscaling below. |
+| `PodDisruptionBudget` | Only when the replica floor is 2 or more (`replicas`, or the HPA's `minReplicas` when autoscaled): `minAvailable: floor - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
 | `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh` on kind, the EKS runbook on `eks`). One HTTP listener on port 80, and a route with no hostnames to the app Service. Class `nginx` on `live` and `prod`, `alb` on `eks`. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
 | `Postgres` | Only when `postgres` is true: the CloudNativePG `Cluster` `postgres`. Needs the operator (see Postgres below). |
 
 `replicas: 1` and `strategy: "Recreate"` are the single-writer default: the old
-pod is gone before the new one starts. A stateless app can raise `replicas`
-and switch to `"RollingUpdate"`. At 2 or more replicas the stack also applies a
+pod is gone before the new one starts. A stateless app switches to
+`"RollingUpdate"`, which also hands the replica count to an HPA (below) with
+`replicas` as its floor. At a floor of 2 or more replicas the stack also applies a
 PodDisruptionBudget (`infra/disruption.ts`) that keeps all but one pod available
 during a drain. One replica gets none: `minAvailable: 1` on a single pod would
 block a drain forever.
+
+### Autoscaling
+
+`strategy: "RollingUpdate"` marks the app as stateless, so the stack also
+applies an `autoscaling/v2` HorizontalPodAutoscaler (`infra/autoscale.ts`)
+named after the app. It targets the serving Deployment at 50% average CPU
+utilization. `minReplicas` is `replicas` from `app.config.ts` (1 in the
+template) and `maxReplicas` is 5, or `replicas` if that is higher. `"Recreate"` gets no
+HPA: a second pod of a single-writer app is a second writer.
+
+- Utilization is a share of `resources.requests.cpu` in `app.config.ts`. The
+  stack refuses to build an HPA without that request.
+- The CPU samples come from metrics-server (see Built-in signals). Without it
+  the HPA shows `<unknown>/50%` and never scales.
+- The HPA owns the replica count, so the `App` Deployment leaves out
+  `spec.replicas`; `replicas` in `app.config.ts` becomes the HPA's floor. The
+  first deploy after switching to `"RollingUpdate"` may drop the Deployment to
+  one pod until the HPA scales it back up to that floor.
+- The PodDisruptionBudget is sized from `minReplicas`: `replicas: 3` keeps 2
+  pods available during a drain, and the template's `replicas: 1` gets none.
+  It is never sized above what the HPA may scale down to, which would block
+  every drain.
+
+Watch it scale:
+
+```sh
+kubectl --context kind-kind-app -n kind-app get hpa -w    # TARGETS cpu: 12%/50%, MINPODS 1, MAXPODS 5, REPLICAS
+```
+
+Scale-up reacts within about 15 to 30 seconds of sustained load. Scale-down
+waits out the default 5-minute stabilization window.
 
 ### Stage profiles
 
@@ -288,8 +322,9 @@ The first push creates the package under the owner's GitHub Packages. Its
 visibility (public or private) is set in that package's settings on GitHub,
 not in this repo. A cluster can pull a public package with no credentials. A
 private package needs an `imagePullSecret` for `ghcr.io` in the app namespace
-before a cluster can pull it. The kind deploy does not use this image yet; it
-still builds its own.
+before a cluster can pull it. Stage `live` always builds its own image. Stage
+`prod` runs this one when `PROD_IMAGE` is set (see "Deploy prod from a CI
+image" below).
 
 ## Shared prod cluster
 
@@ -322,6 +357,9 @@ kind create cluster --config infra/kind-prod.yaml
 
 The CLI `--name` flag overrides a name in the file. With the name in the file,
 `--config` alone is enough.
+
+`infra/kind-multinode.yaml` is an opt-in variant with two workers, for
+rehearsing a node drain (see Draining a node). It is not the shared cluster.
 
 Each app on this cluster needs its own `name` in `infra/app.config.ts` (that
 becomes the namespace). Node ports are cluster-wide, so keep the `PORTS.md`
@@ -360,12 +398,12 @@ and no host port reaches it. Use `kubectl --context kind-prod -n <name>
 port-forward svc/<name>-nginx 8080:80` (NGF names the data plane
 `<gateway>-nginx`) or the tunnel.
 
-Images are built on the machine that runs the deploy and pushed to
-`PROD_REGISTRY` (default `ghcr.io/andysolomon`), not to the per-app kind
-registry. Alchemy uses the local Docker credential when the connection has no
-username or password, so `docker login ghcr.io` first. A public package needs
-nothing else on the node. A private package needs an image pull secret the
-node can use.
+Without `PROD_IMAGE`, images are built on the machine that runs the deploy and
+pushed to `PROD_REGISTRY` (default `ghcr.io/andysolomon`), not to the per-app
+kind registry. That build is single-arch (`PROD_ARCHITECTURE`). Alchemy uses
+the local Docker credential when the connection has no username or password,
+so `docker login ghcr.io` first. A public package needs nothing else on the
+node. A private package needs an image pull secret the node can use.
 
 `pnpm infra:prod` runs `alchemy deploy --stage prod` from `infra/`. A shell
 without a TTY needs `--yes` on that command or the plan is not applied.
@@ -378,11 +416,64 @@ default; an empty value is an error.
 | `PROD_KUBE_CONTEXT` | `kind-<PROD_KIND_CLUSTER>` | Must be exactly that context. `kind-readaloud`, `kind-miniplan`, and any other name are refused, even if they exist and even if they are the current kubectl context. |
 | `PROD_REGISTRY` | `ghcr.io/andysolomon` | Registry host and namespace Alchemy pushes to. Not a URL. |
 | `PROD_ARCHITECTURE` | `amd64` | Image build target (`amd64` or `arm64`). |
+| `PROD_IMAGE` | unset | An image reference with a registry and a tag or digest, such as `ghcr.io/<owner>/<app>:<sha>`. When set, the serving pods run it and nothing is built or pushed. Whitespace, a missing tag or a missing registry host is an error. |
+| `PROD_IMAGE_PULL_SECRET` | unset | Name of a `docker-registry` Secret in the app namespace, added to the serving ServiceAccount's `imagePullSecrets`. Only with `PROD_IMAGE`. |
 
 The context has to be in the kubeconfig Alchemy will read: the first path in
 `$KUBECONFIG`, or `~/.kube/config` when that variable is unset. A missing file
 or a missing context fails the deploy. Prod does not fall back to another
 context and does not create the cluster.
+
+### Deploy prod from a CI image
+
+The `image` job pushes `ghcr.io/<owner>/<app>:<full sha>` for both
+architectures on every default-branch commit. Point prod at one:
+
+```sh
+sha=$(git rev-parse origin/main)
+docker buildx imagetools inspect ghcr.io/<owner>/<app>:$sha   # the tag exists
+PROD_IMAGE=ghcr.io/<owner>/<app>:$sha pnpm infra:prod
+```
+
+`infra/image-source.ts` reads `PROD_IMAGE` from the shell on stage `prod` only
+(prod never reads `.env`, and `live` ignores the variable). The plan then has a
+`ServiceAccount` and no `Image`: no Docker build, no push, no
+`docker login`. The serving Deployment keeps the same probes, securityContext
+and replicas; only its image and ServiceAccount change. Deploying again
+without `PROD_IMAGE` goes back to building and pushing to `PROD_REGISTRY`.
+
+A public package needs nothing else. A private package needs a pull secret in
+the app namespace. Use a classic personal access token with `read:packages`
+only:
+
+```sh
+kubectl --context kind-prod create namespace <name> --dry-run=client -o yaml \
+  | kubectl --context kind-prod apply -f -
+kubectl --context kind-prod -n <name> create secret docker-registry ghcr-pull \
+  --docker-server=ghcr.io --docker-username=<github user> \
+  --docker-password="$GHCR_READ_TOKEN"
+PROD_IMAGE=ghcr.io/<owner>/<app>:$sha PROD_IMAGE_PULL_SECRET=ghcr-pull pnpm infra:prod
+```
+
+The stack lists the secret under the `<name>` ServiceAccount's
+`imagePullSecrets`. Kubernetes copies those onto each pod when it is created,
+so the Deployment itself does not name the secret. The kubelet reads the
+Secret on every pull attempt, so creating it after a deploy that set
+`PROD_IMAGE_PULL_SECRET` is enough. A pod created before the variable was set
+has no reference to it: `kubectl --context kind-prod -n <name> rollout restart
+deployment/<name>`. The stack applies the namespace with server-side apply, so
+creating it first is fine. The Secret is not a stack resource;
+`pnpm infra:prod:down` deletes it along with the namespace.
+
+`ImagePullBackOff` (or `ErrImagePull`) on the serving pod means the node could
+not pull `PROD_IMAGE`: a private package with no pull secret or a token
+without `read:packages`, a tag that CI never pushed (a commit from a pull
+request, or one whose `image` job failed), or a typo in the reference.
+`kubectl --context kind-prod -n <name> describe pod -l
+app.kubernetes.io/name=<name>` shows the registry's answer under Events. With
+`Recreate` the old pod is already gone, so the app is down until the pull
+works. Fix the cause and deploy again; with `RollingUpdate` the old pods keep
+serving meanwhile.
 
 ## EKS (not provisioned)
 
@@ -687,6 +778,135 @@ The data lives on PVC `postgres-1`, not in the pod. Deleting the pod
 (`postgres: false` and deploy, or `pnpm infra:prod:down`) deletes the PVC and
 the data with it. `pnpm infra:down` deletes the whole live cluster. There are
 no backups and no second instance.
+
+## Draining a node
+
+`infra/kind-multinode.yaml` is a kind cluster with one control-plane and two
+workers, for rehearsing node maintenance. `pnpm infra:up` and
+`pnpm infra:prod` never create it, and the shared cluster stays the one-node
+`infra/kind-prod.yaml`. The app goes into it with stage `prod`, which deploys
+into an existing kind cluster named by `PROD_KIND_CLUSTER`.
+
+Create it with a name that is not `prod`, `readaloud` or `miniplan`:
+
+```sh
+n=drill
+kind create cluster --name "$n" --config infra/kind-multinode.yaml
+kubectl --context "kind-$n" get nodes   # <n>-control-plane, <n>-worker, <n>-worker2, all Ready
+```
+
+kind taints the control-plane `NoSchedule`, so the app runs on the two
+workers. `kind create cluster` also makes `kind-$n` kubectl's current context.
+
+Registry. Stage `prod` pushes the image to `PROD_REGISTRY`, and the nodes pull
+it from there. The default `ghcr.io/andysolomon` works on this cluster too
+(`docker login ghcr.io`, public package), but it publishes every rehearsal
+build. A local registry keeps them on this machine. The cluster config
+already points containerd at `/etc/containerd/certs.d`. Start a registry on
+the `kind` network and give each node a `hosts.toml` for it (kind's
+[local registry](https://kind.sigs.k8s.io/docs/user/local-registry/) recipe,
+the one Alchemy uses on `live`):
+
+```sh
+reg_port=5001   # any free port
+docker run -d --name "$n-registry" -p "127.0.0.1:$reg_port:5000" --network kind registry:3
+for node in $(kind get nodes --name "$n"); do
+  docker exec "$node" mkdir -p "/etc/containerd/certs.d/localhost:$reg_port"
+  printf '[host."http://%s:5000"]\n' "$n-registry" |
+    docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/localhost:$reg_port/hosts.toml"
+done
+```
+
+Deploy. Alchemy keeps state per checkout and stage, in
+`infra/.alchemy/state/<stackName>/prod`. A checkout that has deployed to the
+shared cluster would overwrite that state with this cluster's, so deploy from
+a separate checkout (`git worktree add`, or a copy). In that checkout only,
+set `replicas: 3` and `strategy: 'RollingUpdate'` in `infra/app.config.ts`.
+At 2 or more replicas the stack adds the PodDisruptionBudget, here
+`minAvailable: 2`. `RollingUpdate` also adds the HorizontalPodAutoscaler with
+`minReplicas: 3`, so the drain starts from three pods.
+
+```sh
+cd infra
+export PROD_KIND_CLUSTER="$n" PROD_REGISTRY="localhost:$reg_port"
+../scripts/with-docker.sh pnpm exec alchemy deploy --stage prod --yes
+cd ..
+ns=kind-app   # the name in infra/app.config.ts
+kubectl --context "kind-$n" -n "$ns" rollout status deploy/"$ns"
+kubectl --context "kind-$n" -n "$ns" get pods -o wide   # NODE: which worker runs each pod
+kubectl --context "kind-$n" -n "$ns" get pdb            # MIN AVAILABLE 2, ALLOWED DISRUPTIONS 1
+```
+
+`pnpm infra:prod` with the same exports also works and asks before it
+applies. On Apple silicon add `PROD_ARCHITECTURE=arm64`. The scheduler
+usually splits three pods 2 and 1 across the workers, but the stack sets no
+spread constraint or anti-affinity, so all three can land on one. The drain
+is safe either way: the PDB lets it evict one pod at a time, and each
+replacement starts on the other worker.
+
+Watch `/healthz` in a second terminal (set `n` and `ns` there too). Curl the
+NodePort on the control-plane node, which is never drained. kube-proxy there
+forwards to pods on either worker. A `kubectl port-forward` is pinned to one
+pod and breaks when that pod is evicted. The cluster has no
+`extraPortMappings`, so the loop runs inside the node container. On Linux
+the host can curl `$cp_ip` directly. It stops after three minutes and prints
+the counts:
+
+```sh
+node_port=$(kubectl --context "kind-$n" -n "$ns" get svc "$ns-nodeport" -o jsonpath='{.spec.ports[0].nodePort}')
+cp_ip=$(kubectl --context "kind-$n" get node "$n-control-plane" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+docker exec -e URL="http://$cp_ip:$node_port/healthz" "$n-control-plane" bash -c '
+  ok=0; failed=0; end=$((SECONDS + 180))
+  while [ $SECONDS -lt $end ]; do
+    if curl -fsS -o /dev/null --max-time 2 "$URL"; then ok=$((ok + 1)); else failed=$((failed + 1)); fi
+    sleep 0.2
+  done
+  echo "ok=$ok failed=$failed"'
+```
+
+Drain a worker, but not the one running a single Postgres primary (below):
+
+```sh
+kubectl --context "kind-$n" -n "$ns" get pod postgres-1 -o wide   # only with postgres: true
+worker="$n-worker"   # or "$n-worker2": whichever does not run postgres-1
+kubectl --context "kind-$n" drain "$worker" --ignore-daemonsets --delete-emptydir-data --timeout=5m
+kubectl --context "kind-$n" -n "$ns" get pods -o wide   # every app pod on the other worker
+kubectl --context "kind-$n" uncordon "$worker"
+```
+
+While a replacement starts, the drain prints `Cannot evict pod as it would
+violate the pod's disruption budget` and `will retry after 5s`. That is the
+PDB keeping two pods Ready. The drain finishes with `node/<worker> drained`.
+Uncordon lets pods schedule there again but does not move running ones back.
+`kubectl --context "kind-$n" -n "$ns" rollout restart deploy/"$ns"` spreads
+them again.
+
+The loop should show no failures. The serving container has a 5-second
+`preStop` sleep (`infra/workload.ts`), so an evicted pod keeps answering until
+kube-proxy has stopped sending it new connections, and only then gets SIGTERM.
+Without it, a refused connection or a 2-second timeout showed up at an eviction
+on most drains in the rehearsal for this runbook.
+
+Skip the Postgres node. With `postgres: true` there is one CloudNativePG
+instance, `postgres-1`, and draining its node is a database outage. CNPG puts
+PDB `postgres-primary` (`minAvailable: 1`) on the primary, so with one
+instance `kubectl drain` retries that eviction until `--timeout` and leaves
+the node cordoned. Uncordon it. Forcing the eviction (deleting the pod, or
+`--disable-eviction`) stops the database. kind's `standard` StorageClass
+(local-path) pins PVC `postgres-1` to that node, so the pod can't start on
+the other worker. It waits until that node is uncordoned. Maintenance on that
+node needs a second instance first.
+
+Clean up from the same checkout, with the same exports:
+
+```sh
+(cd infra && ../scripts/with-docker.sh pnpm exec alchemy destroy --stage prod --yes)
+kind delete cluster --name "$n"
+docker rm -f "$n-registry"
+kubectl config get-contexts   # kind-$n is gone; pick your usual context with kubectl config use-context
+```
+
+Then remove the separate checkout.
 
 ## Argo CD (opt-in)
 

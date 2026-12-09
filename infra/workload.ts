@@ -1,11 +1,15 @@
 import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Effect from 'effect/Effect'
 import type { AppConfig, RolloutStrategy } from './app.config.ts'
+import { isAutoscaled } from './autoscale.ts'
 import type { AppCluster } from './cluster.ts'
+import type { ImageSource } from './image-source.ts'
 import type { ResolvedSecrets } from './secrets.ts'
 import type { StageProfile } from './stage-profile.ts'
 
 const APP_UID = 1000
+/** How long a terminating serving pod keeps accepting connections before SIGTERM. */
+export const PRESTOP_SLEEP_SECONDS = 5
 
 /** The labels on the serving pods. The Deployment selector and the PodDisruptionBudget both match them. */
 export function servingLabels(config: Pick<AppConfig, 'name'>): { 'app.kubernetes.io/name': string } {
@@ -20,7 +24,7 @@ export interface Workload {
 }
 
 /**
- * Two objects, on purpose.
+ * Two objects, on purpose, when the stack builds the image.
  *
  * `Kubernetes.Deployment` builds the Dockerfile and pushes it to the
  * cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`),
@@ -32,6 +36,11 @@ export interface Workload {
  *
  * The serving Deployment is a manifest (`servingDeploymentManifest`), so
  * those fields stay explicit.
+ *
+ * With an external image (infra/image-source.ts: `prod` and `PROD_IMAGE`)
+ * there is no publisher. The serving pods run that reference under their own
+ * ServiceAccount (`servingServiceAccountManifest`), which carries the pull
+ * secret when there is one.
  */
 export const provideWorkload = (
   cluster: AppCluster,
@@ -39,7 +48,34 @@ export const provideWorkload = (
   config: AppConfig,
   profile: StageProfile,
   secrets: ResolvedSecrets,
+  source: ImageSource,
 ) =>
+  Effect.gen(function* () {
+    const { image, serviceAccountName } =
+      source.kind === 'external'
+        ? yield* useExternalImage(cluster, namespace, config, source)
+        : yield* publishImage(cluster, namespace, config)
+
+    const labels = servingLabels(config)
+    yield* Kubernetes.Manifest('App', {
+      cluster,
+      manifest: servingDeploymentManifest(config, profile, {
+        namespace,
+        labels,
+        serviceAccountName,
+        image,
+        appSecretName: secrets.appSecretName,
+      }),
+    })
+
+    return {
+      imageUri: image,
+      serviceName: config.name,
+      deploymentName: config.name,
+    }
+  })
+
+const publishImage = (cluster: AppCluster, namespace: string, config: AppConfig) =>
   Effect.gen(function* () {
     const image = yield* Kubernetes.Deployment('Image', {
       cluster,
@@ -58,33 +94,51 @@ export const provideWorkload = (
         },
       },
     })
-
-    const labels = servingLabels(config)
-    yield* Kubernetes.Manifest('App', {
-      cluster,
-      manifest: servingDeploymentManifest(config, profile, {
-        namespace,
-        labels,
-        serviceAccountName: image.serviceAccountName,
-        image: image.imageUri,
-        appSecretName: secrets.appSecretName,
-      }),
-    })
-
-    return {
-      imageUri: image.imageUri,
-      serviceName: config.name,
-      deploymentName: config.name,
-    }
+    return { image: image.imageUri, serviceAccountName: image.serviceAccountName }
   })
+
+const useExternalImage = (
+  cluster: AppCluster,
+  namespace: string,
+  config: AppConfig,
+  source: Extract<ImageSource, { kind: 'external' }>,
+) =>
+  Effect.gen(function* () {
+    const serviceAccount = yield* Kubernetes.Manifest('ServiceAccount', {
+      cluster,
+      manifest: servingServiceAccountManifest(config, namespace, source.pullSecret),
+    })
+    return { image: source.image, serviceAccountName: serviceAccount.name }
+  })
+
+/**
+ * The serving pods' ServiceAccount when nothing is built. Named after the
+ * app, not `<name>-image`: switching an existing prod deploy to an external
+ * image deletes the publisher and its `<name>-image` ServiceAccount. No token
+ * is mounted (the pod spec says so too). Pods take `imagePullSecrets` from
+ * their ServiceAccount when they are created.
+ */
+export function servingServiceAccountManifest(
+  config: Pick<AppConfig, 'name'>,
+  namespace: string,
+  pullSecret: string | undefined,
+) {
+  return {
+    apiVersion: 'v1',
+    kind: 'ServiceAccount',
+    metadata: { name: config.name, namespace, labels: servingLabels(config) },
+    automountServiceAccountToken: false,
+    ...(pullSecret === undefined ? {} : { imagePullSecrets: [{ name: pullSecret }] }),
+  }
+}
 
 export interface ServingPod<Image = string, ServiceAccount = string> {
   readonly namespace: string
   /** Deployment, selector and pod labels. */
   readonly labels: Readonly<Record<string, string>>
-  /** The image Deployment's service account; an Alchemy `Output` in the stack. */
+  /** The image Deployment's service account (an Alchemy `Output`), or the app's own with an external image. */
   readonly serviceAccountName: ServiceAccount
-  /** The pushed image reference; an Alchemy `Output` in the stack. */
+  /** The pushed image reference (an Alchemy `Output`), or `PROD_IMAGE`. */
   readonly image: Image
   readonly appSecretName: string | undefined
 }
@@ -92,6 +146,13 @@ export interface ServingPod<Image = string, ServiceAccount = string> {
 /**
  * The serving Deployment. Replicas and rollout strategy come from the stage
  * profile (infra/stage-profile.ts); everything else from the app config.
+ *
+ * An autoscaled profile (`RollingUpdate`, infra/autoscale.ts) leaves out
+ * `spec.replicas`. The HPA owns that field: Alchemy server-side applies this
+ * manifest with `force`, so a `replicas` here would take the field back and
+ * reset the HPA's count on every deploy. The first deploy that drops it may
+ * default the Deployment to 1 pod until the HPA scales it again. Every other
+ * profile keeps `replicas`, so its manifest is unchanged.
  */
 export function servingDeploymentManifest<Image = string, ServiceAccount = string>(
   config: AppConfig,
@@ -103,7 +164,7 @@ export function servingDeploymentManifest<Image = string, ServiceAccount = strin
     kind: 'Deployment',
     metadata: { name: config.name, namespace: pod.namespace, labels: pod.labels },
     spec: {
-      replicas: profile.replicas,
+      ...(isAutoscaled(profile) ? {} : { replicas: profile.replicas }),
       strategy: rollout(profile),
       selector: { matchLabels: pod.labels },
       template: {
@@ -141,6 +202,12 @@ export function servingDeploymentManifest<Image = string, ServiceAccount = strin
                 periodSeconds: 10,
                 failureThreshold: 3,
               }),
+              // On eviction or a rollout, endpoints and kube-proxy drop the pod a
+              // moment after SIGTERM. Without this pause the server closes first
+              // and a request routed in that gap is refused (seen on every few
+              // drains in the README's multi-node rehearsal). The kubelet runs
+              // preStop before SIGTERM; 5s fits well inside the 30s grace period.
+              lifecycle: { preStop: { sleep: { seconds: PRESTOP_SLEEP_SECONDS } } },
             },
           ],
         },
