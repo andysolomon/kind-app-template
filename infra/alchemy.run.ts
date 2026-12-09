@@ -67,7 +67,7 @@ export default Alchemy.Stack(
     const gateway = yield* provideGateway(cluster, namespace, appConfig, profile, workload.serviceName)
 
     // PodDisruptionBudget (infra/disruption.ts): only at 2+ replicas.
-    const pdb = podDisruptionBudget(appConfig, namespace.name)
+    const pdb = podDisruptionBudget(appConfig, profile, namespace.name)
     if (pdb !== undefined) {
       yield* Kubernetes.Manifest('PodDisruptionBudget', { cluster, manifest: pdb })
     }

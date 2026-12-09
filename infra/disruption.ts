@@ -1,4 +1,5 @@
 import type { AppConfig } from './app.config.ts'
+import type { StageProfile } from './stage-profile.ts'
 import { servingLabels } from './workload.ts'
 
 /**
@@ -24,20 +25,24 @@ export type PodDisruptionBudgetManifest<Namespace> = {
 }
 
 /**
- * `undefined` for one replica. `namespace` is a plain name in tests and the
- * Namespace resource's output in the stack, so the PDB waits for its namespace.
+ * `undefined` for one replica. The replica count comes from the stage profile
+ * (infra/stage-profile.ts), the same value the serving Deployment uses.
+ * `namespace` is a plain name in tests and the Namespace resource's output in
+ * the stack, so the PDB waits for its namespace.
  */
 export function podDisruptionBudget<Namespace = string>(
-  config: Pick<AppConfig, 'name' | 'replicas'>,
+  config: Pick<AppConfig, 'name'>,
+  profile: Pick<StageProfile, 'replicas'>,
   namespace: Namespace,
 ): PodDisruptionBudgetManifest<Namespace> | undefined {
-  if (config.replicas < 2) return undefined
+  const { replicas } = profile
+  if (replicas < 2) return undefined
   return {
     apiVersion: 'policy/v1',
     kind: 'PodDisruptionBudget',
     metadata: { name: config.name, namespace },
     spec: {
-      minAvailable: config.replicas - 1,
+      minAvailable: replicas - 1,
       selector: { matchLabels: servingLabels(config) },
     },
   }
