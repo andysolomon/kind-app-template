@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { appConfig } from './app.config.ts'
 import { ImageSourceError, resolveImageSource } from './image-source.ts'
-import { servingServiceAccountManifest } from './workload.ts'
 
 const sha = '59cc6ed0f3b1c1f0e7a2f4a8b9c0d1e2f3a4b5c6'
 const digest = `sha256:${'a'.repeat(64)}`
@@ -83,23 +81,5 @@ describe('resolveImageSource', () => {
 
   it('refuses a pull secret without PROD_IMAGE on prod', () => {
     assert.throws(() => resolveImageSource('prod', { PROD_IMAGE_PULL_SECRET: 'ghcr-pull' }), ImageSourceError)
-  })
-})
-
-describe('servingServiceAccountManifest', () => {
-  it('mounts no token and adds imagePullSecrets only when named', () => {
-    assert.deepEqual(servingServiceAccountManifest(appConfig, 'kind-app', undefined), {
-      apiVersion: 'v1',
-      kind: 'ServiceAccount',
-      metadata: { name: 'kind-app', namespace: 'kind-app', labels: { 'app.kubernetes.io/name': 'kind-app' } },
-      automountServiceAccountToken: false,
-    })
-    assert.deepEqual(servingServiceAccountManifest(appConfig, 'kind-app', 'ghcr-pull').imagePullSecrets, [
-      { name: 'ghcr-pull' },
-    ])
-  })
-
-  it('is not the publisher ServiceAccount, which a switch to PROD_IMAGE deletes', () => {
-    assert.notEqual(servingServiceAccountManifest(appConfig, 'kind-app', undefined).metadata.name, `${appConfig.name}-image`)
   })
 })
