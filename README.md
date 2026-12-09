@@ -45,7 +45,7 @@ pnpm typecheck
 pnpm build && pnpm start
 
 pnpm infra:plan   # what would change
-pnpm infra:up     # create or update the cluster, install NGINX Gateway Fabric, apply the Gateway, print the address
+pnpm infra:up     # create or update the cluster, install metrics-server and NGINX Gateway Fabric, apply the Gateway, print the address
 pnpm infra:down   # delete the per-app live cluster too
 pnpm infra:prod   # deploy into the shared kind cluster (does not create one)
 pnpm url          # print the address again
@@ -222,6 +222,46 @@ Single-writer apps (in-memory rooms, one SQLite file) stay on `Recreate`. A
 rolling update would run the old and new pod side by side, two writers on the
 same state. `Recreate` stops the old pod first, so a bad image means downtime
 until the undo, not a stalled rollout with the old pod still serving.
+
+## Built-in signals
+
+The first look at a misbehaving app needs only kubectl. Each command names
+the context and the namespace (`kind-kind-app` and `kind-app` on `live`;
+`kind-prod` and the app's namespace on `prod`):
+
+```sh
+kubectl --context kind-kind-app -n kind-app top pods                                # CPU and memory per pod
+kubectl --context kind-kind-app top nodes                                           # CPU and memory per node
+kubectl --context kind-kind-app -n kind-app get events --sort-by=.lastTimestamp     # scheduling, probes, pulls, OOM kills
+kubectl --context kind-kind-app -n kind-app rollout status deployment/kind-app      # did the last rollout finish
+kubectl --context kind-kind-app -n kind-app logs deploy/kind-app --tail=100         # add -f to follow, --previous after a crash
+```
+
+`kubectl top` needs [metrics-server](https://github.com/kubernetes-sigs/metrics-server),
+which also gives an HPA its CPU and memory. `pnpm infra:up` installs it on
+`live` with `scripts/install-metrics-server.sh live`. On `prod` it is a manual
+run, once per cluster:
+
+```sh
+scripts/install-metrics-server.sh prod   # kind-${PROD_KIND_CLUSTER:-prod} only
+```
+
+The script downloads the pinned
+[v0.9.1](https://github.com/kubernetes-sigs/metrics-server/releases/tag/v0.9.1)
+`components.yaml`, checks it against its sha256, applies it with
+`kubectl apply --server-side`, and waits for `deployment/metrics-server` in
+`kube-system` and the `v1beta1.metrics.k8s.io` APIService to be Available.
+kind's kubelets serve self-signed certificates, so only a `kind-*` context
+gets `--kubelet-insecure-tls`; any other context keeps certificate checks
+(`scripts/install-metrics-server.sh --print-args <context>` prints the args
+without touching a cluster). `prod` follows the stage guard: `kind-readaloud`,
+`kind-miniplan` or any other name exits 1 before anything is downloaded or
+applied. The first sample takes about 15 seconds; until then `kubectl top`
+prints `<unknown>` or `metrics not available yet`, so read it again.
+
+Prometheus, Grafana and Loki are out of scope: no metrics history, dashboards
+or log aggregation. `kubectl logs` reads only what the current and previous
+container wrote.
 
 ## CI image
 
