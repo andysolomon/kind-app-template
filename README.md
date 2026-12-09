@@ -164,6 +164,7 @@ shell when `publish` is `named`. See below.
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
+| `PodDisruptionBudget` | Only when `replicas` is 2 or more: `minAvailable: replicas - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
 | `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh`). One HTTP listener on port 80, and a route with no hostnames to the app Service. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
@@ -171,7 +172,19 @@ shell when `publish` is `named`. See below.
 
 `replicas: 1` and `strategy: "Recreate"` are the single-writer default: the old
 pod is gone before the new one starts. A stateless app can raise `replicas`
-and switch to `"RollingUpdate"`.
+and switch to `"RollingUpdate"`. At 2 or more replicas the stack also applies a
+PodDisruptionBudget (`infra/disruption.ts`) that keeps all but one pod available
+during a drain. One replica gets none: `minAvailable: 1` on a single pod would
+block a drain forever.
+
+### Stage profiles
+
+`infra/stage-profile.ts` holds the values that differ per stage: the Gateway
+class, the serving Deployment's replicas and rollout strategy, and the
+HTTPRoute hostname. The Gateway and the `App` Deployment read them from the
+profile, not from `app.config.ts` directly. `live` and `prod` both take the
+class, `replicas` and `strategy` from `app.config.ts` and set no hostname.
+Any other stage name fails the deploy before a cluster is touched.
 
 The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
