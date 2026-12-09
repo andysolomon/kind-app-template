@@ -7,6 +7,7 @@
  *     ├─ image Deployment (scaled to zero; builds and pushes the image),
  *     │  or, on prod with PROD_IMAGE, a ServiceAccount and no build
  *     ├─ serving Deployment / Service
+ *     ├─ HPA (RollingUpdate only) / PodDisruptionBudget (a floor of 2+ pods)
  *     ├─ Gateway / HTTPRoute (once the Gateway API CRDs are installed)
  *     ├─ optional cloudflared tunnel
  *     └─ optional CloudNativePG Cluster `postgres` (`postgres: true`)
@@ -27,6 +28,7 @@ import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Alchemy from 'alchemy'
 import * as Effect from 'effect/Effect'
 import { appConfig } from './app.config.ts'
+import { horizontalPodAutoscaler, replicaFloor } from './autoscale.ts'
 import { kubeContextName, provideCluster } from './cluster.ts'
 import { podDisruptionBudget } from './disruption.ts'
 import { loadLocalEnv, stageFromArgv } from './env.ts'
@@ -74,8 +76,15 @@ export default Alchemy.Stack(
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
     const gateway = yield* provideGateway(cluster, namespace, appConfig, profile, workload.serviceName)
 
-    // PodDisruptionBudget (infra/disruption.ts): only at 2+ replicas.
-    const pdb = podDisruptionBudget(appConfig, profile, namespace.name)
+    // HorizontalPodAutoscaler (infra/autoscale.ts): only with RollingUpdate.
+    const hpa = horizontalPodAutoscaler(appConfig, profile, namespace.name)
+    if (hpa !== undefined) {
+      yield* Kubernetes.Manifest('HorizontalPodAutoscaler', { cluster, manifest: hpa })
+    }
+
+    // PodDisruptionBudget (infra/disruption.ts): only at a floor of 2+ replicas.
+    // With an HPA the floor is its minReplicas, so a drain is never blocked.
+    const pdb = podDisruptionBudget(appConfig, { replicas: replicaFloor(profile) }, namespace.name)
     if (pdb !== undefined) {
       yield* Kubernetes.Manifest('PodDisruptionBudget', { cluster, manifest: pdb })
     }

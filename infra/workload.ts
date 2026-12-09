@@ -1,12 +1,15 @@
 import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Effect from 'effect/Effect'
 import type { AppConfig, RolloutStrategy } from './app.config.ts'
+import { isAutoscaled } from './autoscale.ts'
 import type { AppCluster } from './cluster.ts'
 import type { ImageSource } from './image-source.ts'
 import type { ResolvedSecrets } from './secrets.ts'
 import type { StageProfile } from './stage-profile.ts'
 
 const APP_UID = 1000
+/** How long a terminating serving pod keeps accepting connections before SIGTERM. */
+export const PRESTOP_SLEEP_SECONDS = 5
 
 /** The labels on the serving pods. The Deployment selector and the PodDisruptionBudget both match them. */
 export function servingLabels(config: Pick<AppConfig, 'name'>): { 'app.kubernetes.io/name': string } {
@@ -143,6 +146,13 @@ export interface ServingPod<Image = string, ServiceAccount = string> {
 /**
  * The serving Deployment. Replicas and rollout strategy come from the stage
  * profile (infra/stage-profile.ts); everything else from the app config.
+ *
+ * An autoscaled profile (`RollingUpdate`, infra/autoscale.ts) leaves out
+ * `spec.replicas`. The HPA owns that field: Alchemy server-side applies this
+ * manifest with `force`, so a `replicas` here would take the field back and
+ * reset the HPA's count on every deploy. The first deploy that drops it may
+ * default the Deployment to 1 pod until the HPA scales it again. Every other
+ * profile keeps `replicas`, so its manifest is unchanged.
  */
 export function servingDeploymentManifest<Image = string, ServiceAccount = string>(
   config: AppConfig,
@@ -154,7 +164,7 @@ export function servingDeploymentManifest<Image = string, ServiceAccount = strin
     kind: 'Deployment',
     metadata: { name: config.name, namespace: pod.namespace, labels: pod.labels },
     spec: {
-      replicas: profile.replicas,
+      ...(isAutoscaled(profile) ? {} : { replicas: profile.replicas }),
       strategy: rollout(profile),
       selector: { matchLabels: pod.labels },
       template: {
@@ -192,6 +202,12 @@ export function servingDeploymentManifest<Image = string, ServiceAccount = strin
                 periodSeconds: 10,
                 failureThreshold: 3,
               }),
+              // On eviction or a rollout, endpoints and kube-proxy drop the pod a
+              // moment after SIGTERM. Without this pause the server closes first
+              // and a request routed in that gap is refused (seen on every few
+              // drains in the README's multi-node rehearsal). The kubelet runs
+              // preStop before SIGTERM; 5s fits well inside the 30s grace period.
+              lifecycle: { preStop: { sleep: { seconds: PRESTOP_SLEEP_SECONDS } } },
             },
           ],
         },
