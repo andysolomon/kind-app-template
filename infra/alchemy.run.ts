@@ -6,9 +6,10 @@
  *   namespace
  *     ├─ image Deployment (scaled to zero; builds and pushes the image)
  *     ├─ serving Deployment / Service
+ *     ├─ Gateway / HTTPRoute (once the Gateway API CRDs are installed)
  *     └─ optional cloudflared tunnel
  *
- *   pnpm infra:up        create or update the per-app cluster
+ *   pnpm infra:up        create or update the per-app cluster, NGF, and the Gateway
  *   pnpm infra:plan      show what would change on that cluster
  *   pnpm infra:down      tear that cluster down
  *   pnpm infra:prod      deploy into the shared kind cluster
@@ -16,7 +17,7 @@
  *   pnpm url             print the local address, and the quick-tunnel address
  *
  * Change the app in app.config.ts. The modules next to this file are the
- * pieces: cluster, secrets, workload, exposure.
+ * pieces: cluster, secrets, workload, exposure, gateway.
  */
 import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Alchemy from 'alchemy'
@@ -25,6 +26,7 @@ import { appConfig } from './app.config.ts'
 import { kubeContextName, provideCluster } from './cluster.ts'
 import { loadLocalEnv, stageFromArgv } from './env.ts'
 import { provideExposure } from './exposure.ts'
+import { provideGateway } from './gateway.ts'
 import { provideSecrets } from './secrets.ts'
 import { provideWorkload } from './workload.ts'
 
@@ -40,7 +42,7 @@ export default Alchemy.Stack(
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
     const cluster = yield* provideCluster(appConfig)
-    yield* Kubernetes.Manifest('Namespace', {
+    const namespace = yield* Kubernetes.Manifest('Namespace', {
       cluster,
       manifest: {
         apiVersion: 'v1',
@@ -52,11 +54,13 @@ export default Alchemy.Stack(
     const secrets = yield* provideSecrets(cluster, appConfig.name, appConfig)
     const workload = yield* provideWorkload(cluster, appConfig.name, appConfig, secrets)
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
+    const gateway = yield* provideGateway(cluster, namespace, appConfig, workload.serviceName)
 
     return {
       // The loopback host port is an extraPortMapping on the per-app live
       // cluster. The shared prod cluster is not given that mapping.
       ...(stage === 'prod' ? {} : { local: `http://127.0.0.1:${appConfig.hostPort}` }),
+      ...(stage !== 'prod' && gateway.applied ? { gateway: `http://127.0.0.1:${appConfig.gatewayHostPort}` } : {}),
       publish: appConfig.publish,
       kubeContext: kubeContextName(cluster),
       namespace: appConfig.name,
