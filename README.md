@@ -132,8 +132,13 @@ and one data plane on `gatewayNodePort`. Step 2 then drops kubectl's field
 ownership and its last-applied annotation from that Gateway, so a field
 removed from `infra/gateway.ts` is removed from the cluster.
 
+On stage `eks` the same Gateway and HTTPRoute name class `alb` instead, and
+the AWS Load Balancer Controller serves them with an ALB. The installer above
+is kind-only; the EKS runbook below installs that controller.
+
 Set `gatewayClassName`, `gatewayHostPort`, and `gatewayNodePort` in
-`infra/app.config.ts`. `gatewayNodePort` has to be 30000-32767, like
+`infra/app.config.ts`. `gatewayClassName` applies to `live` and `prod`; `eks`
+always uses `alb`. `gatewayNodePort` has to be 30000-32767, like
 `nodePort`, or the config fails to load. The installer provides class `nginx`
 and refuses another class name. The script fetches the manifests from GitHub,
 so it needs network access, and `kubectl kustomize` needs `git`.
@@ -166,7 +171,7 @@ shell when `publish` is `named`. See below.
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
 | `PodDisruptionBudget` | Only when `replicas` is 2 or more: `minAvailable: replicas - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
-| `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh`). One HTTP listener on port 80, and a route with no hostnames to the app Service. |
+| `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh` on kind, the EKS runbook on `eks`). One HTTP listener on port 80, and a route with no hostnames to the app Service. Class `nginx` on `live` and `prod`, `alb` on `eks`. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
 | `Postgres` | Only when `postgres` is true: the CloudNativePG `Cluster` `postgres`. Needs the operator (see Postgres below). |
 
@@ -184,7 +189,10 @@ class, the serving Deployment's replicas and rollout strategy, and the
 HTTPRoute hostname. The Gateway and the `App` Deployment read them from the
 profile, not from `app.config.ts` directly. `live` and `prod` both take the
 class, `replicas` and `strategy` from `app.config.ts` and set no hostname.
-Any other stage name fails the deploy before a cluster is touched.
+`eks` takes `replicas` and `strategy` the same way, sets no hostname, and
+always names class `alb` (see EKS below), so the same Gateway and HTTPRoute
+builders produce an ALB there. Any other stage name fails the deploy before a
+cluster is touched.
 
 The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
@@ -400,11 +408,169 @@ leaves the cluster. `infra/eks-cluster.ts` guards it:
 | `EKS_REGISTRY` | `ghcr.io/andysolomon` | Registry host and namespace Alchemy pushes to. The nodes must be able to pull it. |
 | `EKS_ARCHITECTURE` | `amd64` | Image build target (`amd64` or `arm64`). `t3.medium` is amd64. |
 
-A full eks deploy still fails closed: the stage profiles (`infra/stage-profile.ts`)
-throw for a stage that has none, and the eks profile, ingress class and storage
-class come in a later story (W-000021). Prod's own check is unchanged:
-it still accepts only `kind-<PROD_KIND_CLUSTER>`. Delete the cluster with
-`eksctl delete cluster -f infra/eks-cluster.yaml`.
+Prod's own check is unchanged: it still accepts only
+`kind-<PROD_KIND_CLUSTER>`.
+
+### The ALB door on EKS
+
+Stage `eks` has a profile (`infra/stage-profile.ts`): the Gateway names class
+`alb`, and `replicas` and `strategy` come from `app.config.ts`. Nothing in the
+stack installs the controller behind that class. Do it once per cluster, in
+this order, then deploy.
+
+> **The ALB bills by the hour**, on top of the EKS control plane and the two
+> nodes, from the moment the Gateway is Programmed until it is deleted. It is
+> created by the controller, not by eksctl, so deleting the cluster first can
+> leave it running and block the VPC delete. Tear down in the order under
+> "Delete it" below.
+
+Set these for every command below (`metadata.name` and `metadata.region` from
+`infra/eks-cluster.yaml`):
+
+```sh
+export CLUSTER=kind-app REGION=us-west-2
+export EKS_KUBE_CONTEXT=<the context eksctl wrote>
+export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+```
+
+1. **IAM for the controller.** The policy is account-level; create it once,
+   pinned to the controller version. `iam.withOIDC` in
+   `infra/eks-cluster.yaml` already associated the OIDC provider, so the
+   service account can be created straight away:
+
+   ```sh
+   curl -fsSLo iam-policy.json \
+     https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v3.3.0/docs/install/iam_policy.json
+   aws iam create-policy --policy-name AWSLoadBalancerControllerIAMPolicy \
+     --policy-document file://iam-policy.json
+   eksctl create iamserviceaccount --cluster "$CLUSTER" --region "$REGION" \
+     --namespace kube-system --name aws-load-balancer-controller \
+     --attach-policy-arn "arn:aws:iam::${ACCOUNT_ID}:policy/AWSLoadBalancerControllerIAMPolicy" \
+     --override-existing-serviceaccounts --approve
+   ```
+
+2. **cert-manager**, which issues the controller's webhook certificate:
+
+   ```sh
+   kubectl --context "$EKS_KUBE_CONTEXT" apply \
+     -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+   kubectl --context "$EKS_KUBE_CONTEXT" -n cert-manager wait \
+     --for=condition=Available deployment --all --timeout=180s
+   ```
+
+3. **Gateway API CRDs, once.** The only source is the upstream standard
+   channel at v1.5.0, the version controller v3.3.0 is built for. Install
+   them before the controller: it checks for them when it starts and only
+   then turns on its ALB Gateway support. Nothing else installs them again.
+   The controller's chart ships only its own `gateway.k8s.aws` and
+   `elbv2.k8s.aws` CRDs, and `scripts/install-nginx-gateway.sh` (which
+   applies NGF's copy) is kind-only and must not be pointed at this cluster.
+
+   ```sh
+   kubectl --context "$EKS_KUBE_CONTEXT" apply --server-side \
+     -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.0/standard-install.yaml
+   ```
+
+4. **The controller's CRDs and the controller, v3.3.0.** Apply its CRDs from
+   the same tag (`LoadBalancerConfiguration`, `TargetGroupConfiguration`,
+   `ListenerRuleConfiguration`, `TargetGroupBinding`, ...), then install the
+   chart with `--skip-crds` so they are not applied a second time (and
+   because `helm upgrade` never updates CRDs anyway). `ALBGatewayAPI` is on by
+   default in v3.3.0; it is set explicitly so the flag is visible.
+   `NLBGatewayAPI` is off because this stack has no L4 routes and the
+   experimental CRDs it needs are not installed.
+
+   ```sh
+   LBC=https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v3.3.0/helm/aws-load-balancer-controller/crds
+   kubectl --context "$EKS_KUBE_CONTEXT" apply -f "$LBC/crds.yaml" -f "$LBC/gateway-crds.yaml"
+
+   VPC_ID=$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" \
+     --query cluster.resourcesVpcConfig.vpcId --output text)
+   helm repo add eks https://aws.github.io/eks-charts && helm repo update eks
+   helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
+     --kube-context "$EKS_KUBE_CONTEXT" -n kube-system --version 3.3.0 --skip-crds \
+     --set clusterName="$CLUSTER" --set region="$REGION" --set vpcId="$VPC_ID" \
+     --set serviceAccount.create=false --set serviceAccount.name=aws-load-balancer-controller \
+     --set enableCertManager=true \
+     --set controllerConfig.featureGates.ALBGatewayAPI=true \
+     --set controllerConfig.featureGates.NLBGatewayAPI=false
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system rollout status deployment/aws-load-balancer-controller
+   ```
+
+5. **GatewayClass `alb`.** `infra/eks-gatewayclass.yaml` holds the class
+   (`controllerName: gateway.k8s.aws/alb`), the `LoadBalancerConfiguration`
+   it points at (`scheme: internet-facing`), and that configuration's default
+   `TargetGroupConfiguration` (`targetType: ip`, health check `/readyz`), all
+   in `kube-system`, so `pnpm infra:eks:down` can't delete them with the app
+   namespace. The stack does not apply it:
+
+   ```sh
+   kubectl --context "$EKS_KUBE_CONTEXT" apply -f infra/eks-gatewayclass.yaml
+   kubectl --context "$EKS_KUBE_CONTEXT" get gatewayclass alb   # ACCEPTED True
+   ```
+
+6. **Deploy.** The CRDs are already there, so the first deploy applies the
+   Gateway and HTTPRoute. The controller then creates the ALB, which takes a
+   few minutes to get a DNS name:
+
+   ```sh
+   pnpm infra:eks
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kind-app get gateway kind-app \
+     -o jsonpath='{.status.addresses[0].value}'
+   curl -fsS "http://<that address>/healthz"
+   ```
+
+### Delete it
+
+The controller has to be running to delete the ALB, so remove the Gateway
+first and the cluster last:
+
+```sh
+pnpm infra:eks:down     # deletes the Gateway; the controller deletes the ALB
+# Wait until no load balancer carries this cluster's tag (empty output):
+aws resourcegroupstaggingapi get-resources --region "$REGION" \
+  --resource-type-filters elasticloadbalancing:loadbalancer \
+  --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
+  --query 'ResourceTagMappingList[].ResourceARN'
+kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system scale deployment/aws-load-balancer-controller --replicas=0
+eksctl delete cluster -f infra/eks-cluster.yaml
+```
+
+If the cluster delete stalls on the VPC, look for security groups the
+controller left (`--filters Name=tag:elbv2.k8s.aws/cluster,Values=$CLUSTER`
+on `aws ec2 describe-security-groups`) and delete them. The
+`AWSLoadBalancerControllerIAMPolicy` survives the cluster; it doesn't bill.
+
+### Known gaps on `eks`
+
+The profile resolves, so `pnpm infra:eks` now runs the whole stack against the
+guarded EKS context. Everything it applies goes to that context, but some of
+it was written for kind. A later story (W-000021) owns the EKS overlay:
+
+- **Printed URLs.** The deploy output's `local` and `gateway` are
+  `http://127.0.0.1:...` addresses: `infra/alchemy.run.ts` treats every stage
+  but `prod` as kind. Nothing listens there for `eks`. Use the Gateway's
+  address (step 6).
+- **NodePort Service.** `<name>-nodeport` with the pinned `nodePort` is
+  applied on EKS too. Nothing maps it to loopback there, and eksctl's
+  default security groups don't open node ports to the internet, so it is
+  unused rather than exposed.
+- **Gateway skip message.** If the Gateway API CRDs are missing, the deploy
+  warns and says to run `scripts/install-nginx-gateway.sh`. On `eks`, follow
+  steps 3-5 instead. The CRD check itself reads the eks connection's context
+  and kubeconfig, not `kind-<name>`.
+- **`.env`.** Stage `eks` loads `.env` like `live` (only `prod` skips it), so
+  keys listed in `secretKeys` are copied into a Secret on the EKS cluster.
+- **Image pulls.** The image is pushed to `EKS_REGISTRY` (default
+  `ghcr.io/andysolomon`) for `EKS_ARCHITECTURE`. The stack adds no
+  `imagePullSecret`, so the package must be public or the nodes must have
+  pull access.
+- **Storage.** The opt-in Postgres claims a volume from the cluster's default
+  StorageClass. EKS needs the EBS CSI driver and a gp3 class first (W-000021).
+- **Installers.** `scripts/install-*.sh` (NGF, metrics-server, CNPG, Sealed
+  Secrets, Argo CD) accept only `live` and `prod` and refuse an EKS context.
+- **HTTP only.** The Gateway has one HTTP listener on port 80. There is no
+  HTTPS listener or ACM certificate.
 
 ## Sealed Secrets
 
