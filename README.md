@@ -164,6 +164,10 @@ The `prod` and `eks` stages do not load `.env` (`usesLocalEnv` in
 cluster. Export `CLOUDFLARE_TUNNEL_TOKEN`, and any `secretKeys` the app needs,
 in the shell when deploying either. See below.
 
+With `externalSecrets` on (see External Secrets below), the app Secret comes
+from the platform's Infisical store through ESO instead, and `.env` supplies
+only the tunnel token.
+
 ## What the stack creates
 
 | Resource | Role |
@@ -178,6 +182,7 @@ in the shell when deploying either. See below.
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
 | `Gateway` / `HTTPRoute` | Only once the Gateway API CRDs are on the cluster (`scripts/install-nginx-gateway.sh` on kind, the EKS runbook on `eks`). One HTTP listener on port 80, and a route with no hostnames to the app Service. Class `nginx` on `live` and `prod`, `alb` on `eks`. |
 | `Tunnel` | Only when `publish` is `quick` or `named` |
+| `ExternalSecret` | Only when `externalSecrets` is set: ExternalSecret `<name>-env`, which has ESO write Secret `<name>-env` from the platform's ClusterSecretStore. Needs ESO (see External Secrets below). |
 | `Postgres` | Only when `postgres` is true: the CloudNativePG `Cluster` `postgres`. Needs the operator (see Postgres below). |
 
 With `deploy: 'argocd'` the `App`, `HorizontalPodAutoscaler`,
@@ -950,6 +955,104 @@ apply it with kubectl as above.
   recreating the cluster, install the controller again and re-seal from the
   source values. A backup of that key is a plaintext private key: it never
   goes in git.
+
+## External Secrets (opt-in)
+
+With `externalSecrets` set, the app's keys come from Infisical through the
+[External Secrets Operator](https://external-secrets.io/) (ESO) instead of
+`.env`. Git holds only the ExternalSecret; Infisical holds
+the values. It is off by default (`externalSecrets: false`), and nothing
+below changes a deploy until you turn it on.
+
+**Where the keys live.** Infisical Cloud project `kind-apps`, environment
+`dev`, one folder per app named after it: this app's `API_KEY` is
+`/<name>/API_KEY`. The project holds nothing but app keys, so the identity
+that reads it, `kind-eso` (platform repo, `secrets/README.md`), can read no
+platform credential. Infisical's Free plan cannot narrow a role to one
+environment or folder, so a separate project is the boundary. Each key in
+`secretKeys` must exist in the app's folder under the same name.
+
+**The store.** One `ClusterSecretStore` named `platform-infisical`
+(`PLATFORM_SECRET_STORE` in `infra/app.config.ts`), using ESO's Infisical
+provider with Universal Auth. Kubernetes Auth is not used: Infisical Cloud
+would have to reach the cluster's API server to review service account
+tokens, and a kind API server is on loopback. After ESO is installed:
+
+```sh
+scripts/install-platform-secret-store.sh                # this app's live cluster
+scripts/install-platform-secret-store.sh --stage prod   # kind-${PROD_KIND_CLUSTER:-prod} only
+```
+
+It reads `kind-eso`'s client ID and secret from
+`~/.config/infisical/kind-eso.env` (`INFISICAL_CLIENT_ID`,
+`INFISICAL_CLIENT_SECRET`, mode 600; override the path with
+`INFISICAL_KIND_ESO_CREDS_FILE`), writes them to Secret `infisical-kind-eso`
+in `external-secrets` without putting them on a command line, applies the
+store, and waits until it is `Ready` (ESO signed in). The store is
+cluster-wide: on a shared cluster such as `prod`, every namespace's
+ExternalSecret can read every app folder in `kind-apps`.
+
+**Turn it on** in `infra/app.config.ts`, with at least one key:
+
+```ts
+externalSecrets: { store: PLATFORM_SECRET_STORE },
+secretKeys: ['API_KEY'] as readonly string[],
+```
+
+An empty `secretKeys` with `externalSecrets` on fails to load (nothing to
+pull). With the gate on the stack applies one `external-secrets.io/v1`
+ExternalSecret `<name>-env` in the app namespace (`infra/external-secret.ts`):
+store `ClusterSecretStore/<store>`, one `data` entry per key with remote
+key `/<name>/<KEY>`, `refreshInterval: 1h`, and target Secret
+`<name>-env` with `creationPolicy: Owner`. That is the Secret the serving
+Deployment already loads with `envFrom`, and the one Argo CD's rendered
+Deployment names, so `infra/argocd/` does not change.
+
+**What happens to `.env`.** `infra/secrets.ts` stops copying `secretKeys`
+from `.env` (or the shell on `prod` / `eks`) and plans no `AppSecret`, so ESO
+is the only writer of `<name>-env`. Switching an existing deploy on hands the
+Secret over. ESO adopts the existing `<name>-env` first; at the end of the
+deploy Alchemy deletes the `AppSecret` it used to manage, and ESO recreates
+the Secret from the store at once (the owned Secret's deletion triggers a
+sync). Pods already running keep the `.env` values until they restart, so run
+`kubectl rollout restart deployment/<name>` after the first deploy with the
+gate on. `CLOUDFLARE_TUNNEL_TOKEN` still comes from
+`.env` / the shell into `<name>-tunnel`, as before. With `deploy: 'argocd'`
+the ExternalSecret stays on Alchemy, like the other secrets.
+
+**ESO itself is not part of the stack.** Install it on the cluster first;
+when its CRDs are missing the deploy fails before anything is applied,
+instead of skipping like the Gateway does, because the pods would otherwise
+wait for a Secret nobody writes. Create the cluster with the gate off, then:
+
+```sh
+scripts/install-external-secrets.sh                # this app's live cluster (KUBE_CONTEXT in scripts/app.env)
+scripts/install-external-secrets.sh --stage prod   # kind-${PROD_KIND_CLUSTER:-prod} only
+```
+
+The script applies the pinned
+[v2.15.0](https://github.com/external-secrets/external-secrets/releases/tag/v2.15.0)
+release manifest (checked against its sha256) into namespace
+`external-secrets`, server-side, and waits for the three deployments. Like
+the other installers it passes `--context` to every kubectl call, and
+`--stage prod` refuses any context other than `kind-<PROD_KIND_CLUSTER>`.
+Platform may install ESO on its clusters instead; the stack only needs the
+CRDs and the store.
+
+**Verify:**
+
+```sh
+kubectl --context kind-<name> -n <name> get externalsecret,secret
+# externalsecret.external-secrets.io/<name>-env   ClusterSecretStore   platform-infisical   1h   SecretSynced   True
+# secret/<name>-env                               Opaque               1
+```
+
+`SecretSyncedError` means the store is missing, not Ready, or lacks a key
+(`kubectl describe externalsecret <name>-env` says which). A changed value
+reaches the Secret within an hour (or at once with
+`kubectl annotate externalsecret <name>-env force-sync=$(date +%s) --overwrite`),
+but `envFrom` is read at pod start, so `kubectl rollout restart deployment/<name>`
+after a rotation.
 
 ## Postgres (opt-in)
 

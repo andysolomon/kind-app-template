@@ -32,6 +32,15 @@
  *               infra/render-argocd.ts). The stack keeps the namespace, the
  *               Services, the tunnel, secrets and Postgres (infra/deploy-mode.ts).
  *               The stack never installs Argo CD (scripts/install-argocd.sh).
+ *
+ * `externalSecrets` (every stage, default false): when set to
+ * `{ store: PLATFORM_SECRET_STORE }`, the app Secret `<name>-env` comes from
+ * the External Secrets Operator, not from `.env`. The stack applies one
+ * ExternalSecret (infra/external-secret.ts) that reads every key in
+ * `secretKeys` through the ClusterSecretStore `store`
+ * (scripts/install-platform-secret-store.sh: Infisical project `kind-apps`,
+ * folder `/<name>`). The stack never installs ESO or the store, and
+ * fails the deploy when ESO's CRDs are missing. `secretKeys` must not be empty.
  */
 
 import { POSTGRES_APP_SECRET } from './postgres.ts'
@@ -40,6 +49,15 @@ export type PublishMode = 'none' | 'quick' | 'named'
 export type RolloutStrategy = 'Recreate' | 'RollingUpdate'
 export type DeployMode = 'alchemy' | 'argocd'
 export const DEPLOY_MODES: readonly DeployMode[] = ['alchemy', 'argocd']
+
+/**
+ * The ClusterSecretStore scripts/install-platform-secret-store.sh applies. It
+ * signs in to Infisical as the platform repo's `kind-eso` machine identity.
+ */
+export const PLATFORM_SECRET_STORE = 'platform-infisical'
+
+/** `false`: `.env` fills the app Secret (infra/secrets.ts). Otherwise ESO does, from `store`. */
+export type ExternalSecretsConfig = false | { readonly store: string }
 
 export interface AppConfig {
   readonly name: string
@@ -57,6 +75,7 @@ export interface AppConfig {
   readonly postgres: boolean
   readonly database: boolean
   readonly deploy: DeployMode
+  readonly externalSecrets: ExternalSecretsConfig
   readonly env: Readonly<Record<string, string>>
   readonly secretKeys: readonly string[]
   readonly resources: {
@@ -81,6 +100,7 @@ export const appConfig = {
   postgres: false,
   database: false,
   deploy: 'alchemy',
+  externalSecrets: false as ExternalSecretsConfig,
   env: {
     APP_NAME: 'kind-app',
     APP_VERSION: '0.1.0',
@@ -96,6 +116,8 @@ export const appConfig = {
 export const DATABASE_ENV_KEYS = ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD'] as const
 
 const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
+/** A Kubernetes object name (RFC 1123 subdomain), which a ClusterSecretStore name has to be. */
+const dnsSubdomain = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/
 const envKey = /^[A-Z][A-Z0-9_]*$/
 
 /** Throws on the first value the cluster or kind would reject. Runs when this module loads. */
@@ -155,6 +177,22 @@ export function validateAppConfig(config: AppConfig): void {
   }
   for (const key of config.secretKeys) {
     if (!envKey.test(key)) throw new Error(`secret key is not an env var name: ${key}`)
+  }
+  validateExternalSecrets(config)
+}
+
+function validateExternalSecrets(config: AppConfig): void {
+  const external: unknown = config.externalSecrets
+  if (external === false) return
+  if (typeof external !== 'object' || external === null || Array.isArray(external)) {
+    throw new Error(`externalSecrets must be false or { store: '<ClusterSecretStore name>' }, got ${String(external)}`)
+  }
+  const { store } = external as { store?: unknown }
+  if (typeof store !== 'string' || store.length > 253 || !dnsSubdomain.test(store)) {
+    throw new Error(`externalSecrets.store must be a ClusterSecretStore name (a DNS subdomain), got ${String(store)}`)
+  }
+  if (config.secretKeys.length === 0) {
+    throw new Error('externalSecrets is on but secretKeys is empty: list the keys to pull from the store')
   }
 }
 

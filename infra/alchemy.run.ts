@@ -10,6 +10,7 @@
  *     ├─ HPA (RollingUpdate only) / PodDisruptionBudget (a floor of 2+ pods)
  *     ├─ Gateway / HTTPRoute (once the Gateway API CRDs are installed)
  *     ├─ optional cloudflared tunnel
+ *     ├─ optional ExternalSecret `<name>-env` (`externalSecrets`; needs ESO)
  *     └─ optional CloudNativePG Cluster `postgres` (`postgres: true`)
  *
  * With `deploy: 'argocd'` (app.config.ts) the serving Deployment, Gateway,
@@ -40,6 +41,7 @@ import { plannedObjects } from './deploy-mode.ts'
 import { podDisruptionBudget } from './disruption.ts'
 import { loadLocalEnv, stageFromArgv, usesLocalEnv } from './env.ts'
 import { provideExposure } from './exposure.ts'
+import { provideExternalSecret } from './external-secret.ts'
 import { provideGateway } from './gateway.ts'
 import { type ImageSource, resolveImageSource } from './image-source.ts'
 import { postgresCluster } from './postgres.ts'
@@ -84,6 +86,11 @@ export default Alchemy.Stack(
       },
     })
 
+    // With externalSecrets on, ESO writes the app Secret (infra/external-secret.ts)
+    // and provideSecrets leaves it alone. Fails here when ESO's CRDs are missing.
+    if (plan.has('ExternalSecret')) {
+      yield* provideExternalSecret(cluster, namespace, appConfig)
+    }
     const secrets = yield* provideSecrets(cluster, appConfig.name, appConfig)
     // With deploy 'argocd' the serving Deployment is Argo's; its ServiceAccount stays here.
     const workload: Workload = plan.has('App')
