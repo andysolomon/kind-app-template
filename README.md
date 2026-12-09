@@ -168,8 +168,8 @@ shell when `publish` is `named`. See below.
 | `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, the host port and the gateway host port bound to `127.0.0.1`. Stage `prod` does not create this. |
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. Not created on `prod` when `PROD_IMAGE` is set. |
-| `ServiceAccount` (`prod` with `PROD_IMAGE` only) | ServiceAccount `<name>` for the serving pods, with no token mounted and the optional pull secret. Without `PROD_IMAGE` the pods use the `Image` helper's `<name>-image` account. |
-| `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
+| `ServiceAccount` | ServiceAccount `<name>` for the serving pods on every stage, not the `Image` helper's `<name>-image`. No token is mounted and no Role is bound to it, so the pods hold no Kubernetes credential and cannot read Secrets. Carries the pull secret on `prod` with `PROD_IMAGE_PULL_SECRET`. |
+| `App` | The serving Deployment, on the `<name>` ServiceAccount. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
 | `HorizontalPodAutoscaler` | Only when `strategy` is `"RollingUpdate"`: CPU 50% on the serving Deployment, from `replicas` (at least 1) up to 5 or `replicas`, whichever is higher. See Autoscaling below. |
 | `PodDisruptionBudget` | Only when the replica floor is 2 or more (`replicas`, or the HPA's `minReplicas` when autoscaled): `minAvailable: floor - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
@@ -436,10 +436,10 @@ PROD_IMAGE=ghcr.io/<owner>/<app>:$sha pnpm infra:prod
 ```
 
 `infra/image-source.ts` reads `PROD_IMAGE` from the shell on stage `prod` only
-(prod never reads `.env`, and `live` ignores the variable). The plan then has a
-`ServiceAccount` and no `Image`: no Docker build, no push, no
-`docker login`. The serving Deployment keeps the same probes, securityContext
-and replicas; only its image and ServiceAccount change. Deploying again
+(prod never reads `.env`, and `live` ignores the variable). The plan then has no
+`Image`: no Docker build, no push, no `docker login`. The serving Deployment
+keeps the same ServiceAccount, probes, securityContext and replicas; only its
+image changes. Deploying again
 without `PROD_IMAGE` goes back to building and pushing to `PROD_REGISTRY`.
 
 A public package needs nothing else. A private package needs a pull secret in

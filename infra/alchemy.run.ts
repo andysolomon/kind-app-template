@@ -5,8 +5,8 @@
  *
  *   namespace
  *     ├─ image Deployment (scaled to zero; builds and pushes the image),
- *     │  or, on prod with PROD_IMAGE, a ServiceAccount and no build
- *     ├─ serving Deployment / Service
+ *     │  except on prod with PROD_IMAGE
+ *     ├─ serving ServiceAccount (no token) / Deployment / Service
  *     ├─ HPA (RollingUpdate only) / PodDisruptionBudget (a floor of 2+ pods)
  *     ├─ Gateway / HTTPRoute (once the Gateway API CRDs are installed)
  *     ├─ optional cloudflared tunnel
