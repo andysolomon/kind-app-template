@@ -1,10 +1,16 @@
 import * as Kubernetes from '@alchemy.run/kubernetes'
 import * as Effect from 'effect/Effect'
-import type { AppConfig } from './app.config.ts'
+import type { AppConfig, RolloutStrategy } from './app.config.ts'
 import type { AppCluster } from './cluster.ts'
 import type { ResolvedSecrets } from './secrets.ts'
+import type { StageProfile } from './stage-profile.ts'
 
 const APP_UID = 1000
+
+/** The labels on the serving pods. The Deployment selector and the PodDisruptionBudget both match them. */
+export function servingLabels(config: Pick<AppConfig, 'name'>): { 'app.kubernetes.io/name': string } {
+  return { 'app.kubernetes.io/name': config.name }
+}
 
 export interface Workload {
   /** Content-addressed image reference. An Alchemy `Output` until deploy. */
@@ -24,12 +30,14 @@ export interface Workload {
  * prop. That Deployment is scaled to zero. It publishes the image and does
  * not serve traffic.
  *
- * The serving Deployment is a manifest, so those fields stay explicit.
+ * The serving Deployment is a manifest (`servingDeploymentManifest`), so
+ * those fields stay explicit.
  */
 export const provideWorkload = (
   cluster: AppCluster,
   namespace: string,
   config: AppConfig,
+  profile: StageProfile,
   secrets: ResolvedSecrets,
 ) =>
   Effect.gen(function* () {
@@ -51,58 +59,16 @@ export const provideWorkload = (
       },
     })
 
-    const labels = { 'app.kubernetes.io/name': config.name }
+    const labels = servingLabels(config)
     yield* Kubernetes.Manifest('App', {
       cluster,
-      manifest: {
-        apiVersion: 'apps/v1',
-        kind: 'Deployment',
-        metadata: { name: config.name, namespace, labels },
-        spec: {
-          replicas: config.replicas,
-          strategy: rollout(config),
-          selector: { matchLabels: labels },
-          template: {
-            metadata: { labels },
-            spec: {
-              serviceAccountName: image.serviceAccountName,
-              automountServiceAccountToken: false,
-              terminationGracePeriodSeconds: 30,
-              securityContext: podSecurity(),
-              containers: [
-                {
-                  name: config.name,
-                  image: image.imageUri,
-                  imagePullPolicy: 'IfNotPresent',
-                  ports: [{ name: 'http', containerPort: config.appPort }],
-                  env: containerEnv(config),
-                  ...(secrets.appSecretName === undefined
-                    ? {}
-                    : { envFrom: [{ secretRef: { name: secrets.appSecretName } }] }),
-                  resources: config.resources,
-                  securityContext: {
-                    allowPrivilegeEscalation: false,
-                    capabilities: { drop: ['ALL'] },
-                    runAsNonRoot: true,
-                    runAsUser: APP_UID,
-                    runAsGroup: APP_UID,
-                    seccompProfile: { type: 'RuntimeDefault' },
-                  },
-                  startupProbe: probe('/healthz', config.appPort, {
-                    periodSeconds: 2,
-                    failureThreshold: 30,
-                  }),
-                  readinessProbe: probe('/readyz', config.appPort, { periodSeconds: 5 }),
-                  livenessProbe: probe('/healthz', config.appPort, {
-                    periodSeconds: 10,
-                    failureThreshold: 3,
-                  }),
-                },
-              ],
-            },
-          },
-        },
-      },
+      manifest: servingDeploymentManifest(config, profile, {
+        namespace,
+        labels,
+        serviceAccountName: image.serviceAccountName,
+        image: image.imageUri,
+        appSecretName: secrets.appSecretName,
+      }),
     })
 
     return {
@@ -111,6 +77,77 @@ export const provideWorkload = (
       deploymentName: config.name,
     }
   })
+
+export interface ServingPod<Image = string, ServiceAccount = string> {
+  readonly namespace: string
+  /** Deployment, selector and pod labels. */
+  readonly labels: Readonly<Record<string, string>>
+  /** The image Deployment's service account; an Alchemy `Output` in the stack. */
+  readonly serviceAccountName: ServiceAccount
+  /** The pushed image reference; an Alchemy `Output` in the stack. */
+  readonly image: Image
+  readonly appSecretName: string | undefined
+}
+
+/**
+ * The serving Deployment. Replicas and rollout strategy come from the stage
+ * profile (infra/stage-profile.ts); everything else from the app config.
+ */
+export function servingDeploymentManifest<Image = string, ServiceAccount = string>(
+  config: AppConfig,
+  profile: StageProfile,
+  pod: ServingPod<Image, ServiceAccount>,
+) {
+  return {
+    apiVersion: 'apps/v1',
+    kind: 'Deployment',
+    metadata: { name: config.name, namespace: pod.namespace, labels: pod.labels },
+    spec: {
+      replicas: profile.replicas,
+      strategy: rollout(profile),
+      selector: { matchLabels: pod.labels },
+      template: {
+        metadata: { labels: pod.labels },
+        spec: {
+          serviceAccountName: pod.serviceAccountName,
+          automountServiceAccountToken: false,
+          terminationGracePeriodSeconds: 30,
+          securityContext: podSecurity(),
+          containers: [
+            {
+              name: config.name,
+              image: pod.image,
+              imagePullPolicy: 'IfNotPresent',
+              ports: [{ name: 'http', containerPort: config.appPort }],
+              env: containerEnv(config),
+              ...(pod.appSecretName === undefined
+                ? {}
+                : { envFrom: [{ secretRef: { name: pod.appSecretName } }] }),
+              resources: config.resources,
+              securityContext: {
+                allowPrivilegeEscalation: false,
+                capabilities: { drop: ['ALL'] },
+                runAsNonRoot: true,
+                runAsUser: APP_UID,
+                runAsGroup: APP_UID,
+                seccompProfile: { type: 'RuntimeDefault' },
+              },
+              startupProbe: probe('/healthz', config.appPort, {
+                periodSeconds: 2,
+                failureThreshold: 30,
+              }),
+              readinessProbe: probe('/readyz', config.appPort, { periodSeconds: 5 }),
+              livenessProbe: probe('/healthz', config.appPort, {
+                periodSeconds: 10,
+                failureThreshold: 3,
+              }),
+            },
+          ],
+        },
+      },
+    },
+  }
+}
 
 function podSecurity(): Record<string, unknown> {
   return {
@@ -122,8 +159,8 @@ function podSecurity(): Record<string, unknown> {
   }
 }
 
-export function rollout(config: AppConfig): Record<string, unknown> {
-  if (config.strategy === 'Recreate') return { type: 'Recreate' }
+export function rollout({ strategy }: { readonly strategy: RolloutStrategy }): Record<string, unknown> {
+  if (strategy === 'Recreate') return { type: 'Recreate' }
   return { type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
 }
 

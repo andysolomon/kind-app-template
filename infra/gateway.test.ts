@@ -11,11 +11,15 @@ import {
   type Kubectl,
   type KubectlResult,
 } from './gateway.ts'
+import { type StageProfile, stageProfile } from './stage-profile.ts'
 
 const config: AppConfig = { ...appConfig, name: 'demo', gatewayClassName: 'edge', appPort: 8080 }
+const live = stageProfile('live', config)
+/** What an EKS-style stage would set. Not a real stage: only `live` and `prod` have profiles. */
+const testProfile: StageProfile = { gatewayClassName: 'alb', replicas: 4, strategy: 'RollingUpdate', hostname: undefined }
 
 describe('gatewayManifest', () => {
-  const gateway = gatewayManifest(config, 'demo')
+  const gateway = gatewayManifest(config, live, 'demo')
 
   it('is the Gateway the installer used to apply: <name>/<name>', () => {
     assert.equal(gateway.apiVersion, 'gateway.networking.k8s.io/v1')
@@ -23,9 +27,20 @@ describe('gatewayManifest', () => {
     assert.deepEqual(gateway.metadata, { name: 'demo', namespace: 'demo' })
   })
 
-  it('uses the configured class', () => {
+  it("uses the stage profile's class, which is the configured class on live and prod", () => {
     assert.equal(gateway.spec.gatewayClassName, 'edge')
-    assert.equal(gatewayManifest(appConfig, appConfig.name).spec.gatewayClassName, appConfig.gatewayClassName)
+    for (const stage of ['live', 'prod']) {
+      assert.equal(
+        gatewayManifest(appConfig, stageProfile(stage, appConfig), appConfig.name).spec.gatewayClassName,
+        'nginx',
+      )
+    }
+  })
+
+  it('takes the class from a test profile, not from the app config', () => {
+    const alb = gatewayManifest(config, testProfile, 'demo')
+    assert.equal(alb.spec.gatewayClassName, 'alb')
+    assert.deepEqual({ ...alb, spec: { ...alb.spec, gatewayClassName: 'edge' } }, gateway)
   })
 
   it('has one HTTP listener on port 80 for routes in its own namespace', () => {
@@ -36,7 +51,7 @@ describe('gatewayManifest', () => {
 })
 
 describe('httpRouteManifest', () => {
-  const route = httpRouteManifest(config, 'demo', 'demo', 'demo-svc')
+  const route = httpRouteManifest(config, live, 'demo', 'demo', 'demo-svc')
 
   it('is an HTTPRoute in the app namespace', () => {
     assert.equal(route.apiVersion, 'gateway.networking.k8s.io/v1')
@@ -46,8 +61,8 @@ describe('httpRouteManifest', () => {
 
   it("parents the Gateway's http listener", () => {
     assert.deepEqual(route.spec.parentRefs, [{ name: 'demo', sectionName: 'http' }])
-    assert.equal(route.spec.parentRefs[0]?.name, gatewayManifest(config, 'demo').metadata.name)
-    assert.equal(route.spec.parentRefs[0]?.sectionName, gatewayManifest(config, 'demo').spec.listeners[0]?.name)
+    assert.equal(route.spec.parentRefs[0]?.name, gatewayManifest(config, live, 'demo').metadata.name)
+    assert.equal(route.spec.parentRefs[0]?.sectionName, gatewayManifest(config, live, 'demo').spec.listeners[0]?.name)
   })
 
   it('backs onto the app Service on the app port', () => {
@@ -56,6 +71,17 @@ describe('httpRouteManifest', () => {
 
   it('sets no hostnames', () => {
     assert.equal('hostnames' in route.spec, false)
+  })
+
+  it('sets no hostnames under the test profile either, and is otherwise the same route', () => {
+    const alb = httpRouteManifest(config, testProfile, 'demo', 'demo', 'demo-svc')
+    assert.equal('hostnames' in alb.spec, false)
+    assert.deepEqual(alb, route)
+  })
+
+  it("sets the profile's hostname as the only hostname when it has one", () => {
+    const named = httpRouteManifest(config, { ...testProfile, hostname: 'app.example.com' }, 'demo', 'demo', 'demo-svc')
+    assert.deepEqual(named.spec, { hostnames: ['app.example.com'], ...route.spec })
   })
 })
 
