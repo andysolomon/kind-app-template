@@ -162,7 +162,8 @@ shell when `publish` is `named`. See below.
 | --- | --- |
 | `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, the host port and the gateway host port bound to `127.0.0.1`. Stage `prod` does not create this. |
 | `Namespace` | The app name |
-| `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. |
+| `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. Not created on `prod` when `PROD_IMAGE` is set. |
+| `ServiceAccount` (`prod` with `PROD_IMAGE` only) | ServiceAccount `<name>` for the serving pods, with no token mounted and the optional pull secret. Without `PROD_IMAGE` the pods use the `Image` helper's `<name>-image` account. |
 | `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`. |
 | `PodDisruptionBudget` | Only when `replicas` is 2 or more: `minAvailable: replicas - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
@@ -280,8 +281,9 @@ The first push creates the package under the owner's GitHub Packages. Its
 visibility (public or private) is set in that package's settings on GitHub,
 not in this repo. A cluster can pull a public package with no credentials. A
 private package needs an `imagePullSecret` for `ghcr.io` in the app namespace
-before a cluster can pull it. The kind deploy does not use this image yet; it
-still builds its own.
+before a cluster can pull it. Stage `live` always builds its own image. Stage
+`prod` runs this one when `PROD_IMAGE` is set (see "Deploy prod from a CI
+image" below).
 
 ## Shared prod cluster
 
@@ -352,12 +354,12 @@ and no host port reaches it. Use `kubectl --context kind-prod -n <name>
 port-forward svc/<name>-nginx 8080:80` (NGF names the data plane
 `<gateway>-nginx`) or the tunnel.
 
-Images are built on the machine that runs the deploy and pushed to
-`PROD_REGISTRY` (default `ghcr.io/andysolomon`), not to the per-app kind
-registry. Alchemy uses the local Docker credential when the connection has no
-username or password, so `docker login ghcr.io` first. A public package needs
-nothing else on the node. A private package needs an image pull secret the
-node can use.
+Without `PROD_IMAGE`, images are built on the machine that runs the deploy and
+pushed to `PROD_REGISTRY` (default `ghcr.io/andysolomon`), not to the per-app
+kind registry. That build is single-arch (`PROD_ARCHITECTURE`). Alchemy uses
+the local Docker credential when the connection has no username or password,
+so `docker login ghcr.io` first. A public package needs nothing else on the
+node. A private package needs an image pull secret the node can use.
 
 `pnpm infra:prod` runs `alchemy deploy --stage prod` from `infra/`. A shell
 without a TTY needs `--yes` on that command or the plan is not applied.
@@ -370,11 +372,64 @@ default; an empty value is an error.
 | `PROD_KUBE_CONTEXT` | `kind-<PROD_KIND_CLUSTER>` | Must be exactly that context. `kind-readaloud`, `kind-miniplan`, and any other name are refused, even if they exist and even if they are the current kubectl context. |
 | `PROD_REGISTRY` | `ghcr.io/andysolomon` | Registry host and namespace Alchemy pushes to. Not a URL. |
 | `PROD_ARCHITECTURE` | `amd64` | Image build target (`amd64` or `arm64`). |
+| `PROD_IMAGE` | unset | An image reference with a registry and a tag or digest, such as `ghcr.io/<owner>/<app>:<sha>`. When set, the serving pods run it and nothing is built or pushed. Whitespace, a missing tag or a missing registry host is an error. |
+| `PROD_IMAGE_PULL_SECRET` | unset | Name of a `docker-registry` Secret in the app namespace, added to the serving ServiceAccount's `imagePullSecrets`. Only with `PROD_IMAGE`. |
 
 The context has to be in the kubeconfig Alchemy will read: the first path in
 `$KUBECONFIG`, or `~/.kube/config` when that variable is unset. A missing file
 or a missing context fails the deploy. Prod does not fall back to another
 context and does not create the cluster.
+
+### Deploy prod from a CI image
+
+The `image` job pushes `ghcr.io/<owner>/<app>:<full sha>` for both
+architectures on every default-branch commit. Point prod at one:
+
+```sh
+sha=$(git rev-parse origin/main)
+docker buildx imagetools inspect ghcr.io/<owner>/<app>:$sha   # the tag exists
+PROD_IMAGE=ghcr.io/<owner>/<app>:$sha pnpm infra:prod
+```
+
+`infra/image-source.ts` reads `PROD_IMAGE` from the shell on stage `prod` only
+(prod never reads `.env`, and `live` ignores the variable). The plan then has a
+`ServiceAccount` and no `Image`: no Docker build, no push, no
+`docker login`. The serving Deployment keeps the same probes, securityContext
+and replicas; only its image and ServiceAccount change. Deploying again
+without `PROD_IMAGE` goes back to building and pushing to `PROD_REGISTRY`.
+
+A public package needs nothing else. A private package needs a pull secret in
+the app namespace. Use a classic personal access token with `read:packages`
+only:
+
+```sh
+kubectl --context kind-prod create namespace <name> --dry-run=client -o yaml \
+  | kubectl --context kind-prod apply -f -
+kubectl --context kind-prod -n <name> create secret docker-registry ghcr-pull \
+  --docker-server=ghcr.io --docker-username=<github user> \
+  --docker-password="$GHCR_READ_TOKEN"
+PROD_IMAGE=ghcr.io/<owner>/<app>:$sha PROD_IMAGE_PULL_SECRET=ghcr-pull pnpm infra:prod
+```
+
+The stack lists the secret under the `<name>` ServiceAccount's
+`imagePullSecrets`. Kubernetes copies those onto each pod when it is created,
+so the Deployment itself does not name the secret. The kubelet reads the
+Secret on every pull attempt, so creating it after a deploy that set
+`PROD_IMAGE_PULL_SECRET` is enough. A pod created before the variable was set
+has no reference to it: `kubectl --context kind-prod -n <name> rollout restart
+deployment/<name>`. The stack applies the namespace with server-side apply, so
+creating it first is fine. The Secret is not a stack resource;
+`pnpm infra:prod:down` deletes it along with the namespace.
+
+`ImagePullBackOff` (or `ErrImagePull`) on the serving pod means the node could
+not pull `PROD_IMAGE`: a private package with no pull secret or a token
+without `read:packages`, a tag that CI never pushed (a commit from a pull
+request, or one whose `image` job failed), or a typo in the reference.
+`kubectl --context kind-prod -n <name> describe pod -l
+app.kubernetes.io/name=<name>` shows the registry's answer under Events. With
+`Recreate` the old pod is already gone, so the app is down until the pull
+works. Fix the cause and deploy again; with `RollingUpdate` the old pods keep
+serving meanwhile.
 
 ## EKS (not provisioned)
 
