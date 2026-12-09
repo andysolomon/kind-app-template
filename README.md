@@ -159,8 +159,10 @@ token, the stack creates no Secret.
 mounted into cloudflared, not into the app. Do not also list it in
 `secretKeys` unless the app itself needs the token.
 
-The `prod` stage does not load `.env`. Export `CLOUDFLARE_TUNNEL_TOKEN` in the
-shell when `publish` is `named`. See below.
+The `prod` and `eks` stages do not load `.env` (`usesLocalEnv` in
+`infra/env.ts`), so nothing in a local `.env` reaches a shared or remote
+cluster. Export `CLOUDFLARE_TUNNEL_TOKEN`, and any `secretKeys` the app needs,
+in the shell when deploying either. See below.
 
 ## What the stack creates
 
@@ -169,8 +171,8 @@ shell when `publish` is `named`. See below.
 | `Cluster` (`live` only) | kind cluster `<name>`, registry on `localhost:<registryPort>`, the host port and the gateway host port bound to `127.0.0.1`. Stage `prod` does not create this. |
 | `Namespace` | The app name |
 | `Image` | Builds `Dockerfile` and pushes it to the cluster registry (the kind registry on `live`, `PROD_REGISTRY` on `prod`). Scaled to zero. Alchemy's Deployment helper cannot set probes or a rollout strategy, so this object only publishes the image. Not created on `prod` when `PROD_IMAGE` is set. |
-| `ServiceAccount` (`prod` with `PROD_IMAGE` only) | ServiceAccount `<name>` for the serving pods, with no token mounted and the optional pull secret. Without `PROD_IMAGE` the pods use the `Image` helper's `<name>-image` account. |
-| `App` | The serving Deployment. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
+| `ServiceAccount` | ServiceAccount `<name>` for the serving pods on every stage, not the `Image` helper's `<name>-image`. No token is mounted and no Role is bound to it, so the pods hold no Kubernetes credential and cannot read Secrets. Carries the pull secret on `prod` with `PROD_IMAGE_PULL_SECRET`. |
+| `App` | The serving Deployment, on the `<name>` ServiceAccount. Non-root uid 1000, dropped capabilities, seccomp, requests and a memory limit, startup `/healthz`, readiness `/readyz`, liveness `/healthz`, and a 5-second `preStop` sleep so a terminating pod is out of rotation before it stops accepting connections. |
 | `HorizontalPodAutoscaler` | Only when `strategy` is `"RollingUpdate"`: CPU 50% on the serving Deployment, from `replicas` (at least 1) up to 5 or `replicas`, whichever is higher. See Autoscaling below. |
 | `PodDisruptionBudget` | Only when the replica floor is 2 or more (`replicas`, or the HPA's `minReplicas` when autoscaled): `minAvailable: floor - 1` on the serving pods, so a node drain evicts one pod at a time. |
 | `Service` / `NodePort` | ClusterIP for the tunnel and the HTTPRoute, and a NodePort. On `live`, kind maps that node port to loopback. |
@@ -180,8 +182,7 @@ shell when `publish` is `named`. See below.
 
 With `deploy: 'argocd'` the `App`, `HorizontalPodAutoscaler`,
 `PodDisruptionBudget` and `Gateway` / `HTTPRoute` rows come from Argo CD
-instead, nothing is built, and `ServiceAccount` is created on every stage. See
-Argo CD below.
+instead and nothing is built. See Argo CD below.
 
 `replicas: 1` and `strategy: "Recreate"` are the single-writer default: the old
 pod is gone before the new one starts. A stateless app switches to
@@ -226,13 +227,26 @@ waits out the default 5-minute stabilization window.
 
 `infra/stage-profile.ts` holds the values that differ per stage: the Gateway
 class, the serving Deployment's replicas and rollout strategy, and the
-HTTPRoute hostname. The Gateway and the `App` Deployment read them from the
-profile, not from `app.config.ts` directly. `live` and `prod` both take the
-class, `replicas` and `strategy` from `app.config.ts` and set no hostname.
-`eks` takes `replicas` and `strategy` the same way, sets no hostname, and
-always names class `alb` (see EKS below), so the same Gateway and HTTPRoute
-builders produce an ALB there. Any other stage name fails the deploy before a
-cluster is touched.
+HTTPRoute hostname, and the Postgres StorageClass. The Gateway, the `App`
+Deployment and the Postgres `Cluster` read them from the profile, not from
+`app.config.ts` directly. `live` and `prod` both take the class, `replicas`
+and `strategy` from `app.config.ts`, set no hostname and name no StorageClass.
+
+`eks` is fem-kubernetes' EKS overlay as one record, and takes none of these
+from `app.config.ts`:
+
+| Value | `live` / `prod` | `eks` | fem patch |
+| --- | --- | --- | --- |
+| Gateway class | `gatewayClassName` (`nginx`) | `alb` | `gateway-class-alb.yaml` |
+| Replicas | `replicas` (1) | 4 | `replicas-4.yaml` |
+| Strategy | `strategy` (`Recreate`) | `RollingUpdate` | (fem's base is already rolling) |
+| HTTPRoute hostname | none | none | `httproute-path-only.yaml` |
+| Postgres StorageClass | none (cluster default) | `gp3` | `storageclass-gp3.yaml` |
+
+So the same builders produce an ALB, four rolling pods and gp3 volumes there
+(see EKS below). A single-writer app (`Recreate`, one replica) still gets four
+pods on `eks`; don't deploy one there. Any other stage name fails the deploy
+before a cluster is touched.
 
 The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
@@ -442,10 +456,10 @@ PROD_IMAGE=ghcr.io/<owner>/<app>:$sha pnpm infra:prod
 ```
 
 `infra/image-source.ts` reads `PROD_IMAGE` from the shell on stage `prod` only
-(prod never reads `.env`, and `live` ignores the variable). The plan then has a
-`ServiceAccount` and no `Image`: no Docker build, no push, no
-`docker login`. The serving Deployment keeps the same probes, securityContext
-and replicas; only its image and ServiceAccount change. Deploying again
+(prod never reads `.env`, and `live` ignores the variable). The plan then has no
+`Image`: no Docker build, no push, no `docker login`. The serving Deployment
+keeps the same ServiceAccount, probes, securityContext and replicas; only its
+image changes. Deploying again
 without `PROD_IMAGE` goes back to building and pushing to `PROD_REGISTRY`.
 
 A public package needs nothing else. A private package needs a pull secret in
@@ -510,10 +524,11 @@ Prod's own check is unchanged: it still accepts only
 
 ### The ALB door on EKS
 
-Stage `eks` has a profile (`infra/stage-profile.ts`): the Gateway names class
-`alb`, and `replicas` and `strategy` come from `app.config.ts`. Nothing in the
-stack installs the controller behind that class. Do it once per cluster, in
-this order, then deploy.
+Stage `eks` has a profile (`infra/stage-profile.ts`, see Stage profiles): the
+Gateway names class `alb`, the `App` Deployment runs 4 replicas with
+`RollingUpdate`, and the Postgres `Cluster` asks for StorageClass `gp3`.
+Nothing in the stack installs the controller behind that class or the driver
+behind that StorageClass. Do it once per cluster, in this order, then deploy.
 
 > **The ALB bills by the hour**, on top of the EKS control plane and the two
 > nodes, from the moment the Gateway is Programmed until it is deleted. It is
@@ -606,7 +621,32 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
    kubectl --context "$EKS_KUBE_CONTEXT" get gatewayclass alb   # ACCEPTED True
    ```
 
-6. **Deploy.** The CRDs are already there, so the first deploy applies the
+6. **EBS CSI driver and StorageClass `gp3`.** The Postgres `Cluster` asks
+   for `gp3`. EKS's own `gp2` class uses the old in-tree provisioner, so
+   install the `aws-ebs-csi-driver` add-on with an IAM role for its
+   controller, then apply `infra/eks-storageclass.yaml` (provisioner
+   `ebs.csi.aws.com`, `volumeBindingMode: WaitForFirstConsumer`, so the
+   volume is created in the zone the Postgres pod lands in). The class is
+   cluster-scoped and marked default, and the stack does not apply it.
+   Skip this step only if `postgres` is `false`:
+
+   ```sh
+   eksctl create iamserviceaccount --cluster "$CLUSTER" --region "$REGION" \
+     --namespace kube-system --name ebs-csi-controller-sa \
+     --role-name "AmazonEKS_EBS_CSI_DriverRole_${CLUSTER}" --role-only \
+     --attach-policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy --approve
+   eksctl create addon --cluster "$CLUSTER" --region "$REGION" --name aws-ebs-csi-driver \
+     --service-account-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/AmazonEKS_EBS_CSI_DriverRole_${CLUSTER}"
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system rollout status deployment/ebs-csi-controller
+   kubectl --context "$EKS_KUBE_CONTEXT" apply -f infra/eks-storageclass.yaml
+   kubectl --context "$EKS_KUBE_CONTEXT" get storageclass gp3   # PROVISIONER ebs.csi.aws.com, WaitForFirstConsumer
+   ```
+
+   With `postgres: true` the CNPG operator also has to be on the cluster
+   (see Known gaps). Once it is, PVC `postgres-1` shows `STORAGECLASS gp3`.
+   The EBS volume bills per GB-month until the PVC is deleted.
+
+7. **Deploy.** The CRDs are already there, so the first deploy applies the
    Gateway and HTTPRoute. The controller then creates the ALB, which takes a
    few minutes to get a DNS name:
 
@@ -617,37 +657,213 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
    curl -fsS "http://<that address>/healthz"
    ```
 
-### Delete it
+   The deploy output has no `local` or `gateway` URL on `eks`; those are
+   kind loopback ports. With the profile's 4 replicas and `RollingUpdate`,
+   the stack also applies an HPA from 4 to 5 pods at 50% CPU (`minReplicas`
+   is the replica count, `maxReplicas` stays 5) and a PodDisruptionBudget
+   with `minAvailable: 3`, so a node drain evicts one pod at a time:
 
-The controller has to be running to delete the ALB, so remove the Gateway
-first and the cluster last:
+   ```sh
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kind-app get deploy,hpa,pdb   # 4/4, MINPODS 4 MAXPODS 5, MIN AVAILABLE 3
+   ```
+
+### Metrics on EKS
+
+The stack adds no metrics stack to EKS: no Prometheus, Grafana or Loki, the
+same rule as on kind. The first look is still kubectl
+([Built-in signals](#built-in-signals)), with `--context "$EKS_KUBE_CONTEXT"`
+and `-n kind-app`. `kubectl top` needs metrics-server on EKS too, and
+`scripts/install-metrics-server.sh` refuses an EKS context, so install the EKS
+`metrics-server` add-on by hand if you want it
+(`aws eks create-addon --cluster-name "$CLUSTER" --region "$REGION" --addon-name metrics-server`).
+Events, `rollout status` and `logs` need nothing extra.
+
+For history (node, pod and container CPU and memory, and container logs),
+turn on CloudWatch Container Insights with the
+[`amazon-cloudwatch-observability`](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/install-CloudWatch-Observability-EKS-addon.html)
+EKS add-on. No script or package script runs it; a person does, once per
+cluster, with the exports from the ALB section above (`CLUSTER`, `REGION`,
+`ACCOUNT_ID`).
+
+The add-on's CloudWatch agent needs `CloudWatchAgentServerPolicy`. Give it
+through IRSA, the way the load balancer controller gets its policy:
+`iam.withOIDC` in `infra/eks-cluster.yaml` already set up the OIDC provider.
+The add-on also turns on Application Signals by default, which is why the
+[EKS add-on guide](https://docs.aws.amazon.com/eks/latest/userguide/workloads-add-ons-available-eks.html)
+attaches `AWSXrayWriteOnlyAccess` to the same role:
 
 ```sh
-pnpm infra:eks:down     # deletes the Gateway; the controller deletes the ALB
-# Wait until no load balancer carries this cluster's tag (empty output):
-aws resourcegroupstaggingapi get-resources --region "$REGION" \
-  --resource-type-filters elasticloadbalancing:loadbalancer \
-  --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
-  --query 'ResourceTagMappingList[].ResourceARN'
-kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system scale deployment/aws-load-balancer-controller --replicas=0
-eksctl delete cluster -f infra/eks-cluster.yaml
+eksctl create iamserviceaccount --cluster "$CLUSTER" --region "$REGION" \
+  --namespace amazon-cloudwatch --name cloudwatch-agent \
+  --role-name "${CLUSTER}-cloudwatch-agent" --role-only \
+  --attach-policy-arn arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy \
+  --attach-policy-arn arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess \
+  --approve
+aws eks create-addon --cluster-name "$CLUSTER" --region "$REGION" \
+  --addon-name amazon-cloudwatch-observability \
+  --service-account-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${CLUSTER}-cloudwatch-agent"
+aws eks describe-addon --cluster-name "$CLUSTER" --region "$REGION" \
+  --addon-name amazon-cloudwatch-observability --query addon.status   # "ACTIVE"
 ```
 
-If the cluster delete stalls on the VPC, look for security groups the
-controller left (`--filters Name=tag:elbv2.k8s.aws/cluster,Values=$CLUSTER`
-on `aws ec2 describe-security-groups`) and delete them. The
-`AWSLoadBalancerControllerIAMPolicy` survives the cluster; it doesn't bill.
+The AWS guide lists two other ways to grant the same policy:
+
+- **Node role.** Attach `CloudWatchAgentServerPolicy` to the node group's
+  instance role (`aws iam attach-role-policy --role-name <node role>
+  --policy-arn arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy`) and
+  drop `--service-account-role-arn`. Simpler, but every pod on those nodes
+  can then write to CloudWatch.
+- **EKS Pod Identity** (add-on 3.1.0 or later). Needs the
+  `eks-pod-identity-agent` add-on first; pass
+  `--pod-identity-associations serviceAccount=cloudwatch-agent,roleArn=<role ARN>`
+  to `create-addon` instead of `--service-account-role-arn`.
+
+The metrics show up in the CloudWatch console under Container Insights after
+a few minutes. A status stuck at `CREATING` or `DEGRADED` usually means the
+agent's IAM is missing. Container Insights metrics and the logs it ingests
+and stores bill by usage in CloudWatch, on top of the cluster. The add-on ships container
+logs with Fluent Bit by default; to keep metrics only, add
+`--configuration-values '{ "containerLogs": { "enabled": false } }'` to
+`create-addon`. Its log groups (`/aws/containerinsights/$CLUSTER/...`)
+outlive the cluster; step 6 of "Delete it" removes them.
+
+### Delete it
+
+The EKS control plane, the nodes, the ALB, EBS volumes and CloudWatch logs
+each bill on their own. Some of them were created by controllers inside the
+cluster (the ALB by the load balancer controller, Postgres volumes by the EBS
+CSI driver), not by eksctl, so those controllers have to delete them while
+they still run. Delete from the app outwards, and check by cluster tag at the
+end. No script runs any of this. Use the exports from the ALB section
+(`CLUSTER`, `REGION`, `EKS_KUBE_CONTEXT`); every `kubectl` call passes
+`--context`, so a leftover kind context can't take the deletes.
+
+1. **Save what dies with the cluster.** The Sealed Secrets controller's
+   private key is a Secret in `kube-system` on this cluster.
+   `eksctl delete cluster` deletes it, and every SealedSecret sealed for this
+   cluster can never be decrypted again, even from git. If you want to reuse
+   those sealed files, back the key up first. The file is a plaintext private
+   key: keep it outside the repo and never commit it.
+
+   ```sh
+   (umask 077 && kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system get secret \
+     -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml \
+     > ~/sealed-secrets-key-"$CLUSTER".yaml)
+   ```
+
+   To reuse it, apply that file to the new cluster's `kube-system` and
+   restart the controller (`kubectl --context <new context> -n kube-system
+   delete pod -l name=sealed-secrets-controller`). Otherwise re-seal from the source values,
+   as for a recreated kind cluster ([Sealed Secrets](#sealed-secrets)).
+
+   With `postgres: true`, the data is on an EBS volume behind PVC
+   `postgres-1`, and there are no backups. Dump what you need now.
+
+2. **Stop Argo CD, if you installed it.** `selfHeal: true` puts back what you
+   delete while the Application still syncs. Delete the Application first;
+   its finalizer deletes what it synced:
+
+   ```sh
+   kubectl --context "$EKS_KUBE_CONTEXT" delete -f infra/argocd/eks-application.yaml
+   kubectl --context "$EKS_KUBE_CONTEXT" -n argocd get application   # No resources found
+   ```
+
+3. **Delete the app stack.** `pnpm infra:eks:down` (`alchemy destroy --stage
+   eks`) deletes the app's objects: the Gateway, HTTPRoute, Deployment and,
+   with `postgres: true`, the CNPG `Cluster` and its PVC. It leaves the
+   cluster, the controller and `kube-system` alone. Keep the load balancer
+   controller and the EBS CSI driver running; they delete the ALB and the
+   volume.
+
+   ```sh
+   pnpm infra:eks:down
+   kubectl --context "$EKS_KUBE_CONTEXT" get gateway -A   # no kind-app Gateway (it may sit Terminating briefly)
+   kubectl --context "$EKS_KUBE_CONTEXT" get pv           # no postgres-1 claim left
+   ```
+
+   A PV whose RECLAIM POLICY is `Delete` takes its EBS volume with it once
+   the PVC is gone. One with `Retain` stays, and so does its volume: that is
+   the point of `Retain`. Delete the PV (`kubectl delete pv <name>`) and then
+   the volume yourself (step 6) when you no longer want the data.
+
+4. **Wait for the ALB to go.** The controller takes a minute or two to
+   remove the ALB and its target groups, and the Gateway's absence in
+   kubectl doesn't prove AWS is done. Read it from AWS by the tag the
+   controller puts on everything it creates, not by name (the ALB's name is a
+   truncated hash). Repeat until the output is empty, then stop the
+   controller so it can't create anything during the delete:
+
+   ```sh
+   aws resourcegroupstaggingapi get-resources --region "$REGION" \
+     --resource-type-filters elasticloadbalancing:loadbalancer elasticloadbalancing:targetgroup \
+     --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
+     --query 'ResourceTagMappingList[].ResourceARN'
+   kubectl --context "$EKS_KUBE_CONTEXT" -n kube-system scale deployment/aws-load-balancer-controller --replicas=0
+   ```
+
+5. **Delete the cluster.** It reads the name and region from the file and
+   runs for several minutes. It removes what eksctl created: the control
+   plane, the node group, the VPC, its add-ons and the IAM service accounts
+   it made.
+
+   ```sh
+   eksctl delete cluster -f infra/eks-cluster.yaml
+   eksctl get cluster --region "$REGION"   # No clusters found
+   ```
+
+   If it stalls on the VPC, look for security groups the controller left
+   and delete them, then run the delete again:
+
+   ```sh
+   aws ec2 describe-security-groups --region "$REGION" \
+     --filters "Name=tag:elbv2.k8s.aws/cluster,Values=$CLUSTER" --query 'SecurityGroups[].GroupId'
+   aws ec2 delete-security-group --region "$REGION" --group-id <id>
+   ```
+
+6. **Check for leftovers by cluster tag.** Each command should print `[]`:
+
+   ```sh
+   # Load balancers and target groups the controller left.
+   aws resourcegroupstaggingapi get-resources --region "$REGION" \
+     --resource-type-filters elasticloadbalancing:loadbalancer elasticloadbalancing:targetgroup \
+     --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
+     --query 'ResourceTagMappingList[].ResourceARN'
+   # EBS volumes no instance holds: Retain PVs, or a delete that ran after the driver was gone.
+   # The EBS CSI driver tags every volume it creates ebs.csi.aws.com/cluster=true. That tag
+   # doesn't name the cluster, so check each volume's CSIVolumeName (the PV name) before deleting.
+   aws ec2 describe-volumes --region "$REGION" \
+     --filters Name=tag:ebs.csi.aws.com/cluster,Values=true Name=status,Values=available \
+     --query 'Volumes[].[VolumeId, Tags[?Key==`CSIVolumeName`].Value | [0]]'
+   # Only if the driver runs with a cluster id (the add-on's controller.k8sTagClusterId):
+   aws ec2 describe-volumes --region "$REGION" \
+     --filters "Name=tag:kubernetes.io/cluster/$CLUSTER,Values=owned" Name=status,Values=available \
+     --query 'Volumes[].VolumeId'
+   # Container Insights log groups, if you turned it on.
+   aws logs describe-log-groups --region "$REGION" \
+     --log-group-name-prefix "/aws/containerinsights/$CLUSTER/" --query 'logGroups[].logGroupName'
+   ```
+
+   Delete what they print:
+
+   ```sh
+   aws elbv2 delete-load-balancer --region "$REGION" --load-balancer-arn <arn>
+   aws elbv2 delete-target-group --region "$REGION" --target-group-arn <arn>
+   aws ec2 delete-volume --region "$REGION" --volume-id <id>
+   aws logs delete-log-group --region "$REGION" --log-group-name <name>
+   ```
+
+The `AWSLoadBalancerControllerIAMPolicy` is account-level and survives the
+cluster. An unused policy doesn't bill; delete it only if you won't stand the
+cluster up again. Remove the stale context with
+`kubectl config delete-context "$EKS_KUBE_CONTEXT"`.
 
 ### Known gaps on `eks`
 
-The profile resolves, so `pnpm infra:eks` now runs the whole stack against the
-guarded EKS context. Everything it applies goes to that context, but some of
-it was written for kind. A later story (W-000021) owns the EKS overlay:
+`pnpm infra:eks` runs the whole stack against the guarded EKS context with
+the profile above, reads no `.env`, prints no loopback URLs, and puts
+Postgres on `gp3`. Everything it applies goes to that context, but some of it
+was still written for kind:
 
-- **Printed URLs.** The deploy output's `local` and `gateway` are
-  `http://127.0.0.1:...` addresses: `infra/alchemy.run.ts` treats every stage
-  but `prod` as kind. Nothing listens there for `eks`. Use the Gateway's
-  address (step 6).
 - **NodePort Service.** `<name>-nodeport` with the pinned `nodePort` is
   applied on EKS too. Nothing maps it to loopback there, and eksctl's
   default security groups don't open node ports to the internet, so it is
@@ -656,16 +872,16 @@ it was written for kind. A later story (W-000021) owns the EKS overlay:
   warns and says to run `scripts/install-nginx-gateway.sh`. On `eks`, follow
   steps 3-5 instead. The CRD check itself reads the eks connection's context
   and kubeconfig, not `kind-<name>`.
-- **`.env`.** Stage `eks` loads `.env` like `live` (only `prod` skips it), so
-  keys listed in `secretKeys` are copied into a Secret on the EKS cluster.
 - **Image pulls.** The image is pushed to `EKS_REGISTRY` (default
   `ghcr.io/andysolomon`) for `EKS_ARCHITECTURE`. The stack adds no
   `imagePullSecret`, so the package must be public or the nodes must have
   pull access.
-- **Storage.** The opt-in Postgres claims a volume from the cluster's default
-  StorageClass. EKS needs the EBS CSI driver and a gp3 class first (W-000021).
 - **Installers.** `scripts/install-*.sh` (NGF, metrics-server, CNPG, Sealed
   Secrets, Argo CD) accept only `live` and `prod` and refuse an EKS context.
+  With `postgres: true` the CNPG operator has to be installed on EKS by hand
+  first, or the deploy fails on the unknown `Cluster` kind. Without
+  metrics-server the HPA holds the 4-pod floor but shows `<unknown>/50%` and
+  never scales to 5.
 - **HTTP only.** The Gateway has one HTTP listener on port 80. There is no
   HTTPS listener or ACM certificate.
 
@@ -743,7 +959,9 @@ app namespace (`infra/postgres.ts`): one instance, a 1Gi PVC, database
 `appdb` owned by `appuser`. The spec names no password. The operator
 generates one and writes it to Secret `postgres-app` in the same namespace.
 The default is `false`, and the stack applies nothing for Postgres. The app
-Deployment does not read that Secret yet.
+Deployment does not read that Secret yet. On kind the `Cluster` names no
+StorageClass, so the PVC gets the cluster default (`standard`). On `eks` it
+asks for `gp3` (`spec.storage.storageClass`), which the EKS runbook creates.
 
 The `Cluster` kind comes from the operator, so install it first, once per
 cluster. `pnpm infra:up` and `pnpm infra:prod` never run this:
@@ -932,7 +1150,7 @@ app objects, on every stage:
 | Namespace | stack | stack (the Application does not create it) |
 | Serving Deployment, Gateway, HTTPRoute, HPA, PDB | stack | Argo, from `infra/argocd/<stage>/` |
 | Image publisher (`Image`) | stack | none: the pods pull CI's GHCR image |
-| ServiceAccount `<name>` | stack (`PROD_IMAGE` only) | stack |
+| ServiceAccount `<name>` | stack | stack |
 | ClusterIP `Service`, `NodePort` | stack | stack |
 | Tunnel, `TunnelMetrics`, Secrets, Postgres | stack | stack |
 

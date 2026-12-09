@@ -5,8 +5,8 @@
  *
  *   namespace
  *     ├─ image Deployment (scaled to zero; builds and pushes the image),
- *     │  or, on prod with PROD_IMAGE, a ServiceAccount and no build
- *     ├─ serving Deployment / Service
+ *     │  except on prod with PROD_IMAGE
+ *     ├─ serving ServiceAccount (no token) / Deployment / Service
  *     ├─ HPA (RollingUpdate only) / PodDisruptionBudget (a floor of 2+ pods)
  *     ├─ Gateway / HTTPRoute (once the Gateway API CRDs are installed)
  *     ├─ optional cloudflared tunnel
@@ -38,23 +38,24 @@ import { horizontalPodAutoscaler, replicaFloor } from './autoscale.ts'
 import { type AppCluster, kubeContextName, provideCluster } from './cluster.ts'
 import { plannedObjects } from './deploy-mode.ts'
 import { podDisruptionBudget } from './disruption.ts'
-import { loadLocalEnv, stageFromArgv } from './env.ts'
+import { loadLocalEnv, stageFromArgv, usesLocalEnv } from './env.ts'
 import { provideExposure } from './exposure.ts'
 import { provideGateway } from './gateway.ts'
-import { resolveImageSource } from './image-source.ts'
+import { type ImageSource, resolveImageSource } from './image-source.ts'
 import { postgresCluster } from './postgres.ts'
 import { provideSecrets } from './secrets.ts'
 import { isStageName, stageProfile } from './stage-profile.ts'
 import { provideWorkload, servingServiceAccountManifest, type Workload } from './workload.ts'
 
-if (stageFromArgv() !== 'prod') loadLocalEnv()
+// Only live reads .env; prod and eks take values from the shell (infra/env.ts).
+if (usesLocalEnv(stageFromArgv())) loadLocalEnv()
 
 export default Alchemy.Stack(
   appConfig.stackName,
   {
     providers: Kubernetes.providers(),
     state: Alchemy.localState(),
-    secrets: ({ stage }) => (stage === 'prod' ? [] : [Alchemy.Secrets.DotEnv()]),
+    secrets: ({ stage }) => (usesLocalEnv(stage) ? [Alchemy.Secrets.DotEnv()] : []),
   },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
@@ -63,7 +64,7 @@ export default Alchemy.Stack(
       try: () => stageProfile(stage, appConfig),
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
     }).pipe(Effect.orDie)
-    // PROD_IMAGE from the shell (prod never loads .env); an invalid ref fails here too.
+    // PROD_IMAGE from the shell (only live loads .env); an invalid ref fails here too.
     const imageSource = yield* Effect.try({
       try: () => resolveImageSource(stage, process.env),
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
@@ -87,7 +88,7 @@ export default Alchemy.Stack(
     // With deploy 'argocd' the serving Deployment is Argo's; its ServiceAccount stays here.
     const workload: Workload = plan.has('App')
       ? yield* provideWorkload(cluster, appConfig.name, appConfig, profile, secrets, imageSource)
-      : yield* argocdServingAccount(cluster)
+      : yield* argocdServingAccount(cluster, imageSource)
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
     const gateway = plan.has('Gateway')
       ? yield* provideGateway(cluster, namespace, appConfig, profile, workload.serviceName)
@@ -113,14 +114,15 @@ export default Alchemy.Stack(
     // Opt-in Postgres (infra/postgres.ts). Needs the CNPG operator on this
     // cluster (scripts/install-cnpg.sh). The operator writes Secret postgres-app.
     if (plan.has('Postgres')) {
-      yield* Kubernetes.Manifest('Postgres', { cluster, manifest: postgresCluster(namespace.name) })
+      yield* Kubernetes.Manifest('Postgres', { cluster, manifest: postgresCluster(namespace.name, profile) })
     }
 
     return {
-      // The loopback host port is an extraPortMapping on the per-app live
-      // cluster. The shared prod cluster is not given that mapping.
-      ...(stage === 'prod' ? {} : { local: `http://127.0.0.1:${appConfig.hostPort}` }),
-      ...(stage !== 'prod' && gateway.applied ? { gateway: `http://127.0.0.1:${appConfig.gatewayHostPort}` } : {}),
+      // The loopback host ports are extraPortMappings on the per-app live
+      // cluster only. Neither prod nor eks has them; on eks the Gateway's
+      // address is the ALB's DNS name, which the controller sets later.
+      ...(stage === 'live' ? { local: `http://127.0.0.1:${appConfig.hostPort}` } : {}),
+      ...(stage === 'live' && gateway.applied ? { gateway: `http://127.0.0.1:${appConfig.gatewayHostPort}` } : {}),
       publish: appConfig.publish,
       kubeContext: kubeContextName(cluster),
       namespace: appConfig.name,
@@ -133,11 +135,11 @@ export default Alchemy.Stack(
 )
 
 /** `deploy: 'argocd'`: the ServiceAccount the rendered Deployment names, and the names exposure selects. */
-function argocdServingAccount(cluster: AppCluster) {
+function argocdServingAccount(cluster: AppCluster, imageSource: ImageSource) {
   return Effect.gen(function* () {
     yield* Kubernetes.Manifest('ServiceAccount', {
       cluster,
-      manifest: servingServiceAccountManifest(appConfig, appConfig.name, undefined),
+      manifest: servingServiceAccountManifest(appConfig, appConfig.name, imageSource),
     })
     return { imageUri: undefined, serviceName: appConfig.name, deploymentName: appConfig.name } satisfies Workload
   })

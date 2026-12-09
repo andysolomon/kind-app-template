@@ -7,7 +7,7 @@ import { type ServingPod, servingDeploymentManifest } from './workload.ts'
 const pod: ServingPod = {
   namespace: 'kind-app',
   labels: { 'app.kubernetes.io/name': 'kind-app' },
-  serviceAccountName: 'kind-app-image',
+  serviceAccountName: 'kind-app',
   image: 'localhost:5020/kind-app-image:abc123',
   appSecretName: undefined,
 }
@@ -24,7 +24,7 @@ const templateDeployment = {
     template: {
       metadata: { labels: { 'app.kubernetes.io/name': 'kind-app' } },
       spec: {
-        serviceAccountName: 'kind-app-image',
+        serviceAccountName: 'kind-app',
         automountServiceAccountToken: false,
         terminationGracePeriodSeconds: 30,
         securityContext: {
@@ -67,7 +67,13 @@ const templateDeployment = {
 }
 
 /** What an EKS-style stage would set. Not a real stage: only `live` and `prod` have profiles. */
-const testProfile: StageProfile = { gatewayClassName: 'alb', replicas: 4, strategy: 'RollingUpdate', hostname: undefined }
+const testProfile: StageProfile = {
+  gatewayClassName: 'alb',
+  replicas: 4,
+  strategy: 'RollingUpdate',
+  hostname: undefined,
+  storageClassName: undefined,
+}
 
 describe('servingDeploymentManifest', () => {
   it('is unchanged on live and prod, key order included', () => {

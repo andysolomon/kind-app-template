@@ -38,9 +38,12 @@ export interface Workload {
  * those fields stay explicit.
  *
  * With an external image (infra/image-source.ts: `prod` and `PROD_IMAGE`)
- * there is no publisher. The serving pods run that reference under their own
- * ServiceAccount (`servingServiceAccountManifest`), which carries the pull
- * secret when there is one.
+ * there is no publisher, and the serving pods run that reference.
+ *
+ * Either way the serving pods run under their own ServiceAccount
+ * (`servingServiceAccountManifest`), never the publisher's `<name>-image`.
+ * It is one resource on both paths, so switching prod between building and
+ * `PROD_IMAGE` only adds or drops its pull secret.
  */
 export const provideWorkload = (
   cluster: AppCluster,
@@ -51,10 +54,11 @@ export const provideWorkload = (
   source: ImageSource,
 ) =>
   Effect.gen(function* () {
-    const { image, serviceAccountName } =
-      source.kind === 'external'
-        ? yield* useExternalImage(cluster, namespace, config, source)
-        : yield* publishImage(cluster, namespace, config)
+    const serviceAccount = yield* Kubernetes.Manifest('ServiceAccount', {
+      cluster,
+      manifest: servingServiceAccountManifest(config, namespace, source),
+    })
+    const image = source.kind === 'external' ? source.image : yield* publishImage(cluster, namespace, config)
 
     const labels = servingLabels(config)
     yield* Kubernetes.Manifest('App', {
@@ -62,7 +66,7 @@ export const provideWorkload = (
       manifest: servingDeploymentManifest(config, profile, {
         namespace,
         labels,
-        serviceAccountName,
+        serviceAccountName: serviceAccount.name,
         image,
         appSecretName: secrets.appSecretName,
       }),
@@ -94,35 +98,25 @@ const publishImage = (cluster: AppCluster, namespace: string, config: AppConfig)
         },
       },
     })
-    return { image: image.imageUri, serviceAccountName: image.serviceAccountName }
-  })
-
-const useExternalImage = (
-  cluster: AppCluster,
-  namespace: string,
-  config: AppConfig,
-  source: Extract<ImageSource, { kind: 'external' }>,
-) =>
-  Effect.gen(function* () {
-    const serviceAccount = yield* Kubernetes.Manifest('ServiceAccount', {
-      cluster,
-      manifest: servingServiceAccountManifest(config, namespace, source.pullSecret),
-    })
-    return { image: source.image, serviceAccountName: serviceAccount.name }
+    return image.imageUri
   })
 
 /**
- * The serving pods' ServiceAccount when nothing is built. Named after the
- * app, not `<name>-image`: switching an existing prod deploy to an external
- * image deletes the publisher and its `<name>-image` ServiceAccount. No token
- * is mounted (the pod spec says so too). Pods take `imagePullSecrets` from
- * their ServiceAccount when they are created.
+ * The serving pods' ServiceAccount, on every stage. Named after the app, not
+ * `<name>-image`: the publisher's account belongs to a Deployment that only
+ * pushes images, and switching prod to an external image deletes it.
+ *
+ * No token is mounted (the pod spec says so too), and the stack binds no Role
+ * to it, so a compromised serving process holds no Kubernetes credential and
+ * cannot read Secrets. The pull secret is only for an external image; pods
+ * take `imagePullSecrets` from their ServiceAccount when they are created.
  */
 export function servingServiceAccountManifest(
   config: Pick<AppConfig, 'name'>,
   namespace: string,
-  pullSecret: string | undefined,
+  source: ImageSource,
 ) {
+  const pullSecret = source.kind === 'external' ? source.pullSecret : undefined
   return {
     apiVersion: 'v1',
     kind: 'ServiceAccount',
@@ -136,7 +130,7 @@ export interface ServingPod<Image = string, ServiceAccount = string> {
   readonly namespace: string
   /** Deployment, selector and pod labels. */
   readonly labels: Readonly<Record<string, string>>
-  /** The image Deployment's service account (an Alchemy `Output`), or the app's own with an external image. */
+  /** The app's own ServiceAccount (`servingServiceAccountManifest`; an Alchemy `Output` until deploy). */
   readonly serviceAccountName: ServiceAccount
   /** The pushed image reference (an Alchemy `Output`), or `PROD_IMAGE`. */
   readonly image: Image

@@ -77,12 +77,11 @@ export function plannedObjects(
   }
   if (config.postgres) planned.add('Postgres')
 
-  if (config.deploy === 'argocd') {
-    planned.add('ServiceAccount')
-    return planned
-  }
+  // The serving ServiceAccount is Alchemy's in both modes (infra/workload.ts).
+  planned.add('ServiceAccount')
+  if (config.deploy === 'argocd') return planned
 
-  planned.add(imageSource.kind === 'external' ? 'ServiceAccount' : 'Image')
+  if (imageSource.kind === 'build') planned.add('Image')
   planned.add('App')
   planned.add('Gateway')
   planned.add('HTTPRoute')

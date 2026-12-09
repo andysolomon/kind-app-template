@@ -23,7 +23,7 @@ describe("plannedObjects with deploy: 'alchemy' (the default)", () => {
   it('plans the serving Deployment and the Gateway, as before the field existed', () => {
     assert.deepEqual(
       plan({ deploy: 'alchemy' }),
-      sorted(['Namespace', 'Image', 'App', 'Service', 'NodePort', 'Gateway', 'HTTPRoute']),
+      sorted(['Namespace', 'Image', 'ServiceAccount', 'App', 'Service', 'NodePort', 'Gateway', 'HTTPRoute']),
     )
   })
 
@@ -33,6 +33,7 @@ describe("plannedObjects with deploy: 'alchemy' (the default)", () => {
       sorted([
         'Namespace',
         'Image',
+        'ServiceAccount',
         'App',
         'Service',
         'NodePort',
@@ -83,7 +84,7 @@ describe("plannedObjects with deploy: 'argocd'", () => {
     assert.ok(!plan({ deploy: 'argocd', publish: 'none' }).includes('Tunnel'))
   })
 
-  it('moves exactly ARGOCD_OWNED (plus the publisher) out of the alchemy plan', () => {
+  it('moves exactly ARGOCD_OWNED (plus the publisher) out of the alchemy plan and adds nothing', () => {
     const config: Partial<AppConfig> = { strategy: 'RollingUpdate', replicas: 3, publish: 'quick', postgres: true }
     const alchemy = new Set(plan({ ...config, deploy: 'alchemy' }))
     const argocd = new Set(plan({ ...config, deploy: 'argocd' }))
@@ -93,7 +94,7 @@ describe("plannedObjects with deploy: 'argocd'", () => {
     )
     assert.deepEqual(
       [...argocd].filter((object) => !alchemy.has(object)),
-      ['ServiceAccount'],
+      [],
     )
   })
 
