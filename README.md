@@ -956,29 +956,41 @@ apply it with kubectl as above.
   source values. A backup of that key is a plaintext private key: it never
   goes in git.
 
-## External Secrets (opt-in, waits on platform)
+## External Secrets (opt-in)
 
-With `externalSecrets` set, the app's keys come from the platform repo's
-Infisical project through the [External Secrets Operator](https://external-secrets.io/)
-(ESO) instead of `.env`. Git holds only the ExternalSecret; Infisical holds
+With `externalSecrets` set, the app's keys come from Infisical through the
+[External Secrets Operator](https://external-secrets.io/) (ESO) instead of
+`.env`. Git holds only the ExternalSecret; Infisical holds
 the values. It is off by default (`externalSecrets: false`), and nothing
 below changes a deploy until you turn it on.
 
-**What platform must publish first.** One `ClusterSecretStore` named
-`platform-infisical` (`PLATFORM_SECRET_STORE` in `infra/app.config.ts`; the
-name is provisional until platform creates the store), using ESO's Infisical
-provider, scoped to the project, environment and folder that hold this app's
-keys, with a machine identity that can read them. The platform repo plans
-that identity as `kind-eso` in `secrets/README.md`; it does not exist yet.
-Each key in `secretKeys` must exist in that scope under the same name.
+**Where the keys live.** Infisical Cloud project `kind-apps`, environment
+`dev`, one folder per app named after it: this app's `API_KEY` is
+`/<name>/API_KEY`. The project holds nothing but app keys, so the identity
+that reads it, `kind-eso` (platform repo, `secrets/README.md`), can read no
+platform credential. Infisical's Free plan cannot narrow a role to one
+environment or folder, so a separate project is the boundary. Each key in
+`secretKeys` must exist in the app's folder under the same name.
 
-> Note for platform: `secrets/README.md` plans Kubernetes Auth for
-> `kind-eso`. Infisical Cloud has to reach the cluster's API server to
-> review the service account token, and a local kind cluster's API is on
-> loopback, so that likely won't work for kind. Universal Auth (client ID
-> plus a client secret held in a Kubernetes Secret the store references) is
-> the method that works without inbound access. This is a note, not a
-> decision for this repo.
+**The store.** One `ClusterSecretStore` named `platform-infisical`
+(`PLATFORM_SECRET_STORE` in `infra/app.config.ts`), using ESO's Infisical
+provider with Universal Auth. Kubernetes Auth is not used: Infisical Cloud
+would have to reach the cluster's API server to review service account
+tokens, and a kind API server is on loopback. After ESO is installed:
+
+```sh
+scripts/install-platform-secret-store.sh                # this app's live cluster
+scripts/install-platform-secret-store.sh --stage prod   # kind-${PROD_KIND_CLUSTER:-prod} only
+```
+
+It reads `kind-eso`'s client ID and secret from
+`~/.config/infisical/kind-eso.env` (`INFISICAL_CLIENT_ID`,
+`INFISICAL_CLIENT_SECRET`, mode 600; override the path with
+`INFISICAL_KIND_ESO_CREDS_FILE`), writes them to Secret `infisical-kind-eso`
+in `external-secrets` without putting them on a command line, applies the
+store, and waits until it is `Ready` (ESO signed in). The store is
+cluster-wide: on a shared cluster such as `prod`, every namespace's
+ExternalSecret can read every app folder in `kind-apps`.
 
 **Turn it on** in `infra/app.config.ts`, with at least one key:
 
@@ -990,8 +1002,8 @@ secretKeys: ['API_KEY'] as readonly string[],
 An empty `secretKeys` with `externalSecrets` on fails to load (nothing to
 pull). With the gate on the stack applies one `external-secrets.io/v1`
 ExternalSecret `<name>-env` in the app namespace (`infra/external-secret.ts`):
-store `ClusterSecretStore/<store>`, one `data` entry per key with the key
-name as the remote key, `refreshInterval: 1h`, and target Secret
+store `ClusterSecretStore/<store>`, one `data` entry per key with remote
+key `/<name>/<KEY>`, `refreshInterval: 1h`, and target Secret
 `<name>-env` with `creationPolicy: Owner`. That is the Secret the serving
 Deployment already loads with `envFrom`, and the one Argo CD's rendered
 Deployment names, so `infra/argocd/` does not change.

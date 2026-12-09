@@ -4,8 +4,8 @@
 # external-secrets. The app stack never installs ESO; with `externalSecrets`
 # on in infra/app.config.ts it fails until ESO's CRDs exist.
 #
-# It installs the operator only. The ClusterSecretStore (Infisical) and its
-# credentials are the platform repo's (README, External Secrets).
+# It installs the operator only. scripts/install-platform-secret-store.sh adds
+# the ClusterSecretStore (Infisical) and its credentials.
 #
 #   scripts/install-external-secrets.sh [--stage live|prod] [--context NAME]
 #
@@ -139,4 +139,4 @@ kubectl --context "$context" wait --for=condition=Established --timeout=60s \
   crd/externalsecrets.external-secrets.io crd/clustersecretstores.external-secrets.io
 
 echo "External Secrets Operator ${VERSION} is running on ${context}."
-echo "Next: the ClusterSecretStore from the platform repo, then externalSecrets in infra/app.config.ts."
+echo "Next: scripts/install-platform-secret-store.sh, then externalSecrets in infra/app.config.ts."

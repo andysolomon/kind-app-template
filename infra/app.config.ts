@@ -37,8 +37,9 @@
  * `{ store: PLATFORM_SECRET_STORE }`, the app Secret `<name>-env` comes from
  * the External Secrets Operator, not from `.env`. The stack applies one
  * ExternalSecret (infra/external-secret.ts) that reads every key in
- * `secretKeys` through the ClusterSecretStore `store`, which the platform
- * repo publishes (Infisical). The stack never installs ESO or the store, and
+ * `secretKeys` through the ClusterSecretStore `store`
+ * (scripts/install-platform-secret-store.sh: Infisical project `kind-apps`,
+ * folder `/<name>`). The stack never installs ESO or the store, and
  * fails the deploy when ESO's CRDs are missing. `secretKeys` must not be empty.
  */
 
@@ -50,10 +51,8 @@ export type DeployMode = 'alchemy' | 'argocd'
 export const DEPLOY_MODES: readonly DeployMode[] = ['alchemy', 'argocd']
 
 /**
- * The ClusterSecretStore name the platform repo will publish for its Infisical
- * project. Provisional: platform has not created the store (or its `kind-eso`
- * machine identity) yet, so check the name it ships before turning
- * `externalSecrets` on.
+ * The ClusterSecretStore scripts/install-platform-secret-store.sh applies. It
+ * signs in to Infisical as the platform repo's `kind-eso` machine identity.
  */
 export const PLATFORM_SECRET_STORE = 'platform-infisical'
 

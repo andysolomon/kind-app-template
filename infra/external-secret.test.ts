@@ -123,10 +123,10 @@ describe('externalSecretManifest', () => {
     assert.equal(manifest.spec.target.name, resolvedAppSecretName(config, 0))
   })
 
-  it('pulls each secretKey by its own name, in order, and nothing else', () => {
+  it("pulls each secretKey from the app's own folder, in order, and nothing else", () => {
     assert.deepEqual(manifest.spec.data, [
-      { secretKey: 'API_KEY', remoteRef: { key: 'API_KEY' } },
-      { secretKey: 'MAPBOX_TOKEN', remoteRef: { key: 'MAPBOX_TOKEN' } },
+      { secretKey: 'API_KEY', remoteRef: { key: '/demo/API_KEY' } },
+      { secretKey: 'MAPBOX_TOKEN', remoteRef: { key: '/demo/MAPBOX_TOKEN' } },
     ])
     assert.ok(!('dataFrom' in manifest.spec))
   })

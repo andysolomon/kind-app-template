@@ -16,9 +16,10 @@ import { appSecretName } from './secrets.ts'
  * (infra/argocd.ts). ESO owns that Secret (`creationPolicy: Owner`), so
  * infra/secrets.ts stops writing it from `.env`: one writer per Secret.
  *
- * Which Infisical project, environment and folder a key comes from is the
- * store's business, and the store is the platform repo's. Here a remote key
- * is just the env var name.
+ * The store (scripts/install-platform-secret-store.sh) picks the Infisical
+ * project and environment. Each app keeps its keys in its own folder named
+ * after the app, so a remote key is the absolute path `/<name>/<KEY>`
+ * (ESO's Infisical provider reads a leading `/` as a folder path).
  *
  * The stack installs neither ESO nor the store. Unlike the Gateway door
  * (infra/gateway.ts), a missing CRD fails the deploy instead of skipping:
@@ -51,6 +52,11 @@ export function externalSecretPlanned(config: Pick<AppConfig, 'externalSecrets'>
   return externalSecretStore(config) !== undefined
 }
 
+/** Where a key lives in the store: folder `/<name>`, secret `<KEY>`. */
+export function externalSecretRemoteKey(config: Pick<AppConfig, 'name'>, key: string): string {
+  return `/${config.name}/${key}`
+}
+
 /**
  * The ExternalSecret. `namespace` is a string in tests and the Namespace
  * resource's `name` output in the stack. Throws when `externalSecrets` is off.
@@ -70,7 +76,7 @@ export function externalSecretManifest<Namespace = string>(
       refreshInterval: EXTERNAL_SECRET_REFRESH_INTERVAL,
       secretStoreRef: { kind: 'ClusterSecretStore', name: store },
       target: { name, creationPolicy: 'Owner' },
-      data: config.secretKeys.map((key) => ({ secretKey: key, remoteRef: { key } })),
+      data: config.secretKeys.map((key) => ({ secretKey: key, remoteRef: { key: externalSecretRemoteKey(config, key) } })),
     },
   }
 }
