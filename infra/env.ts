@@ -5,9 +5,8 @@ import { resolve } from 'node:path'
  * Load dotenv files into `process.env` without printing values.
  *
  * Commands run with cwd `infra/`. The repo-root `.env` wins over `infra/.env`,
- * and anything already exported in the shell wins over both. The `prod` stage
- * does not call this. It reads the process environment only, so a shared
- * cluster is not configured from this file.
+ * and anything already exported in the shell wins over both. Only stage
+ * `live` calls this (`usesLocalEnv`).
  */
 export function loadLocalEnv(cwd = process.cwd()): void {
   const shellKeys = new Set(Object.keys(process.env))
@@ -15,6 +14,18 @@ export function loadLocalEnv(cwd = process.cwd()): void {
   // exported in the shell are left alone.
   applyFile(resolve(cwd, '.env'), shellKeys)
   applyFile(resolve(cwd, '../.env'), shellKeys)
+}
+
+/**
+ * True only for `live`, the per-app kind cluster on this machine. `prod` (the
+ * shared kind cluster) and `eks` read the shell environment only, so values in
+ * a local `.env` are never copied into a Secret on a shared or remote cluster.
+ * Any other stage is false too; it has no profile and fails the deploy anyway.
+ * infra/alchemy.run.ts uses this for both `loadLocalEnv` and Alchemy's DotEnv
+ * secrets provider.
+ */
+export function usesLocalEnv(stage: string): boolean {
+  return stage === 'live'
 }
 
 export function parseEnv(text: string, file: string): ReadonlyMap<string, string> {

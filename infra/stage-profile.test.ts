@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { type AppConfig, appConfig } from './app.config.ts'
-import { EKS_GATEWAY_CLASS_NAME, isStageName, STAGES, stageProfile } from './stage-profile.ts'
+import {
+  EKS_GATEWAY_CLASS_NAME,
+  EKS_REPLICAS,
+  EKS_STORAGE_CLASS_NAME,
+  isStageName,
+  STAGES,
+  stageProfile,
+} from './stage-profile.ts'
 
 describe('stageProfile', () => {
-  it('resolves live to class nginx, the template replicas and strategy, and no hostname', () => {
+  it('resolves live to class nginx, the template replicas and strategy, no hostname and no storage class', () => {
     assert.deepEqual(stageProfile('live', appConfig), {
       gatewayClassName: 'nginx',
       replicas: 1,
       strategy: 'Recreate',
       hostname: undefined,
+      storageClassName: undefined,
     })
   })
 
@@ -25,28 +33,31 @@ describe('stageProfile', () => {
         replicas: 3,
         strategy: 'RollingUpdate',
         hostname: undefined,
+        storageClassName: undefined,
       })
     }
   })
 
-  it('resolves eks to class alb, the template replicas and strategy, and no hostname', () => {
+  it("resolves eks to fem's EKS overlay: class alb, 4 replicas, RollingUpdate, gp3, no hostname", () => {
     assert.equal(EKS_GATEWAY_CLASS_NAME, 'alb')
+    assert.equal(EKS_REPLICAS, 4)
+    assert.equal(EKS_STORAGE_CLASS_NAME, 'gp3')
     assert.deepEqual(stageProfile('eks', appConfig), {
       gatewayClassName: 'alb',
-      replicas: 1,
-      strategy: 'Recreate',
+      replicas: 4,
+      strategy: 'RollingUpdate',
       hostname: undefined,
+      storageClassName: 'gp3',
     })
   })
 
-  it("takes eks's replicas and strategy from app.config.ts but never its class", () => {
-    const stateless: AppConfig = { ...appConfig, gatewayClassName: 'edge', replicas: 3, strategy: 'RollingUpdate' }
-    assert.deepEqual(stageProfile('eks', stateless), {
-      gatewayClassName: 'alb',
-      replicas: 3,
-      strategy: 'RollingUpdate',
-      hostname: undefined,
-    })
+  it('takes nothing on eks from app.config.ts', () => {
+    const configs: AppConfig[] = [
+      { ...appConfig, gatewayClassName: 'edge', replicas: 3, strategy: 'RollingUpdate' },
+      { ...appConfig, replicas: 1, strategy: 'Recreate' },
+      { ...appConfig, replicas: 7, strategy: 'RollingUpdate' },
+    ]
+    for (const config of configs) assert.deepEqual(stageProfile('eks', config), stageProfile('eks', appConfig))
   })
 
   it('has profiles for live, prod and eks only', () => {

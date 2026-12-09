@@ -10,7 +10,13 @@
  *
  * The CRD comes from the operator (`scripts/install-cnpg.sh`), which has to
  * be installed on the cluster before the stack applies this.
+ *
+ * The StorageClass comes from the stage profile (infra/stage-profile.ts). On
+ * kind it names none, so the PVC gets the cluster default (`standard`). On
+ * `eks` it names `gp3` (infra/eks-storageclass.yaml), fem's
+ * storageclass-gp3.yaml patch.
  */
+import type { StageProfile } from './stage-profile.ts'
 
 export const POSTGRES_CLUSTER_NAME = 'postgres'
 export const POSTGRES_DATABASE = 'appdb'
@@ -24,7 +30,7 @@ export type PostgresClusterManifest<Namespace> = {
   readonly metadata: { readonly name: string; readonly namespace: Namespace }
   readonly spec: {
     readonly instances: number
-    readonly storage: { readonly size: string }
+    readonly storage: { readonly size: string; readonly storageClass?: string }
     readonly bootstrap: {
       readonly initdb: { readonly database: string; readonly owner: string }
     }
@@ -37,14 +43,16 @@ export type PostgresClusterManifest<Namespace> = {
  */
 export function postgresCluster<Namespace = string>(
   namespace: Namespace,
+  profile: Pick<StageProfile, 'storageClassName'>,
 ): PostgresClusterManifest<Namespace> {
+  const { storageClassName } = profile
   return {
     apiVersion: 'postgresql.cnpg.io/v1',
     kind: 'Cluster',
     metadata: { name: POSTGRES_CLUSTER_NAME, namespace },
     spec: {
       instances: 1,
-      storage: { size: '1Gi' },
+      storage: storageClassName === undefined ? { size: '1Gi' } : { size: '1Gi', storageClass: storageClassName },
       bootstrap: {
         initdb: { database: POSTGRES_DATABASE, owner: POSTGRES_OWNER },
       },

@@ -17,7 +17,13 @@ const config: AppConfig = { ...appConfig, name: 'demo', gatewayClassName: 'edge'
 const live = stageProfile('live', config)
 const eks = stageProfile('eks', config)
 /** A profile with values no stage sets, to show the builders read the profile. */
-const testProfile: StageProfile = { gatewayClassName: 'alb', replicas: 4, strategy: 'RollingUpdate', hostname: undefined }
+const testProfile: StageProfile = {
+  gatewayClassName: 'alb',
+  replicas: 4,
+  strategy: 'RollingUpdate',
+  hostname: undefined,
+  storageClassName: undefined,
+}
 
 describe('gatewayManifest', () => {
   const gateway = gatewayManifest(config, live, 'demo')

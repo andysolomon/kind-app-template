@@ -31,7 +31,7 @@ import { appConfig } from './app.config.ts'
 import { horizontalPodAutoscaler, replicaFloor } from './autoscale.ts'
 import { kubeContextName, provideCluster } from './cluster.ts'
 import { podDisruptionBudget } from './disruption.ts'
-import { loadLocalEnv, stageFromArgv } from './env.ts'
+import { loadLocalEnv, stageFromArgv, usesLocalEnv } from './env.ts'
 import { provideExposure } from './exposure.ts'
 import { provideGateway } from './gateway.ts'
 import { resolveImageSource } from './image-source.ts'
@@ -40,14 +40,15 @@ import { provideSecrets } from './secrets.ts'
 import { stageProfile } from './stage-profile.ts'
 import { provideWorkload } from './workload.ts'
 
-if (stageFromArgv() !== 'prod') loadLocalEnv()
+// Only live reads .env; prod and eks take values from the shell (infra/env.ts).
+if (usesLocalEnv(stageFromArgv())) loadLocalEnv()
 
 export default Alchemy.Stack(
   appConfig.stackName,
   {
     providers: Kubernetes.providers(),
     state: Alchemy.localState(),
-    secrets: ({ stage }) => (stage === 'prod' ? [] : [Alchemy.Secrets.DotEnv()]),
+    secrets: ({ stage }) => (usesLocalEnv(stage) ? [Alchemy.Secrets.DotEnv()] : []),
   },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
@@ -56,7 +57,7 @@ export default Alchemy.Stack(
       try: () => stageProfile(stage, appConfig),
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
     }).pipe(Effect.orDie)
-    // PROD_IMAGE from the shell (prod never loads .env); an invalid ref fails here too.
+    // PROD_IMAGE from the shell (only live loads .env); an invalid ref fails here too.
     const imageSource = yield* Effect.try({
       try: () => resolveImageSource(stage, process.env),
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
@@ -92,14 +93,15 @@ export default Alchemy.Stack(
     // Opt-in Postgres (infra/postgres.ts). Needs the CNPG operator on this
     // cluster (scripts/install-cnpg.sh). The operator writes Secret postgres-app.
     if (appConfig.postgres) {
-      yield* Kubernetes.Manifest('Postgres', { cluster, manifest: postgresCluster(namespace.name) })
+      yield* Kubernetes.Manifest('Postgres', { cluster, manifest: postgresCluster(namespace.name, profile) })
     }
 
     return {
-      // The loopback host port is an extraPortMapping on the per-app live
-      // cluster. The shared prod cluster is not given that mapping.
-      ...(stage === 'prod' ? {} : { local: `http://127.0.0.1:${appConfig.hostPort}` }),
-      ...(stage !== 'prod' && gateway.applied ? { gateway: `http://127.0.0.1:${appConfig.gatewayHostPort}` } : {}),
+      // The loopback host ports are extraPortMappings on the per-app live
+      // cluster only. Neither prod nor eks has them; on eks the Gateway's
+      // address is the ALB's DNS name, which the controller sets later.
+      ...(stage === 'live' ? { local: `http://127.0.0.1:${appConfig.hostPort}` } : {}),
+      ...(stage === 'live' && gateway.applied ? { gateway: `http://127.0.0.1:${appConfig.gatewayHostPort}` } : {}),
       publish: appConfig.publish,
       kubeContext: kubeContextName(cluster),
       namespace: appConfig.name,

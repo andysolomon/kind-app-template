@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { describe, it } from 'node:test'
-import { loadLocalEnv, parseEnv, stageFromArgv } from './env.ts'
+import { loadLocalEnv, parseEnv, stageFromArgv, usesLocalEnv } from './env.ts'
 
 describe('parseEnv', () => {
   it('reads comments, exports, and quotes', () => {
@@ -65,5 +65,27 @@ describe('stageFromArgv', () => {
   it('reads --stage and otherwise defaults to live', () => {
     assert.equal(stageFromArgv(['node', 'alchemy', '--stage', 'prod']), 'prod')
     assert.equal(stageFromArgv(['node', 'alchemy']), 'live')
+  })
+})
+
+describe('usesLocalEnv', () => {
+  it('loads .env only on live', () => {
+    assert.equal(usesLocalEnv('live'), true)
+  })
+
+  it('reads the shell only on prod and eks, so local values never reach those clusters', () => {
+    assert.equal(usesLocalEnv('prod'), false)
+    assert.equal(usesLocalEnv('eks'), false)
+  })
+
+  it('reads the shell only on any other stage', () => {
+    for (const stage of ['dev', 'Live', 'EKS', ' live', '']) assert.equal(usesLocalEnv(stage), false)
+  })
+
+  it('is what alchemy.run.ts asks, for both loadLocalEnv and the DotEnv secrets provider', () => {
+    const stack = readFileSync(new URL('./alchemy.run.ts', import.meta.url), 'utf8')
+    assert.match(stack, /^if \(usesLocalEnv\(stageFromArgv\(\)\)\) loadLocalEnv\(\)$/m)
+    assert.match(stack, /secrets: \(\{ stage \}\) => \(usesLocalEnv\(stage\) \? \[Alchemy\.Secrets\.DotEnv\(\)\] : \[\]\)/)
+    assert.equal(stack.includes("!== 'prod') loadLocalEnv"), false)
   })
 })
