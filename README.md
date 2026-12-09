@@ -189,3 +189,67 @@ The context has to be in the kubeconfig Alchemy will read: the first path in
 `$KUBECONFIG`, or `~/.kube/config` when that variable is unset. A missing file
 or a missing context fails the deploy. Prod does not fall back to another
 context and does not create the cluster.
+
+## Argo CD (opt-in)
+
+`pnpm infra:up` and `pnpm infra:prod` never install Argo CD. It is a separate
+step per cluster, and today it reconciles one fixture, not the app.
+`infra/argocd-application.yaml` points at `infra/argocd-fixture/`, one
+`pause` Deployment with the app's pod security, in namespace
+`argocd-fixture`. Which objects Argo owns instead of Alchemy comes later.
+
+Install Argo CD v3.4.3 server-side into namespace `argocd`:
+
+```sh
+scripts/install-argocd.sh live   # context from scripts/app.env (kind-kind-app)
+scripts/install-argocd.sh prod   # context kind-${PROD_KIND_CLUSTER:-prod}
+```
+
+Every kubectl call passes `--context`, so the current context does not
+matter. `prod` follows the stage guard above: `PROD_KUBE_CONTEXT` must be
+exactly `kind-<PROD_KIND_CLUSTER>`, and `kind-readaloud`, `kind-miniplan` or
+any other name exits non-zero before anything is applied. A context missing
+from the kubeconfig also stops it. The script creates the namespace, runs
+`kubectl apply --server-side -n argocd -f` on the upstream `install.yaml`,
+and waits for the Deployments and the application controller.
+
+Apply the Application. Argo reads `infra/argocd-fixture` from GitHub at
+`targetRevision` (`main`), not from this checkout, so the fixture has to be
+pushed. To try a branch, change `targetRevision` to it first. A repo made
+from this template changes `repoURL` too.
+
+```sh
+ctx=kind-prod   # or kind-kind-app
+kubectl --context "$ctx" apply -f infra/argocd-application.yaml
+kubectl --context "$ctx" -n argocd get application   # SYNC STATUS Synced, HEALTH Healthy
+```
+
+`syncPolicy.automated` has `prune: true` and `selfHeal: true`. A hand edit is
+reverted, and an object removed from git is deleted:
+
+```sh
+kubectl --context "$ctx" -n argocd-fixture scale deploy/argocd-fixture --replicas=3
+kubectl --context "$ctx" -n argocd-fixture get deploy argocd-fixture -w   # back to 1
+```
+
+Log in once, change the admin password, then delete the bootstrap Secret.
+`argocd-initial-admin-secret` holds the first admin password in a
+well-known Secret; Argo does not need it after the change. This uses the
+[argocd CLI](https://argo-cd.readthedocs.io/en/stable/cli_installation/):
+
+```sh
+kubectl --context "$ctx" -n argocd port-forward svc/argocd-server 8081:443 &
+kubectl --context "$ctx" -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath='{.data.password}' | base64 -d; echo
+argocd login 127.0.0.1:8081 --username admin --insecure   # paste that password
+argocd account update-password                            # current, then new
+kubectl --context "$ctx" -n argocd delete secret argocd-initial-admin-secret
+```
+
+The UI is at https://127.0.0.1:8081 while the port-forward runs (self-signed
+certificate, hence `--insecure`).
+
+Remove the fixture with
+`kubectl --context "$ctx" delete -f infra/argocd-application.yaml`. The
+Application's finalizer deletes the Deployment it synced first. The
+namespace `argocd-fixture` stays.
