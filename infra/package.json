@@ -10,7 +10,7 @@
     "prod": "../scripts/with-docker.sh alchemy deploy --stage prod",
     "prod:down": "../scripts/with-docker.sh alchemy destroy --stage prod",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test app.config.test.ts env.test.ts prod-cluster.test.ts"
+    "test": "node --test '*.test.ts'"
   },
   "devDependencies": {
     "@alchemy.run/kubernetes": "2.0.0-beta.87",
