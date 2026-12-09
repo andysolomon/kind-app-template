@@ -10,6 +10,10 @@
  *   "none"  — loopback only, http://127.0.0.1:<hostPort>
  *   "quick" — Cloudflare quick tunnel (new hostname whenever the tunnel pod starts)
  *   "named" — `cloudflared tunnel run` with CLOUDFLARE_TUNNEL_TOKEN from .env
+ *
+ * Gateway (NGINX Gateway Fabric, `scripts/install-nginx-gateway.sh`): on stage
+ * `live` the data plane's listener port 80 is pinned to `gatewayNodePort`,
+ * which kind maps to http://127.0.0.1:<gatewayHostPort>.
  */
 
 export type PublishMode = 'none' | 'quick' | 'named'
@@ -22,6 +26,9 @@ export interface AppConfig {
   readonly nodePort: number
   readonly hostPort: number
   readonly registryPort: number
+  readonly gatewayClassName: string
+  readonly gatewayHostPort: number
+  readonly gatewayNodePort: number
   readonly replicas: number
   readonly strategy: RolloutStrategy
   readonly publish: PublishMode
@@ -40,6 +47,9 @@ export const appConfig = {
   nodePort: 30200,
   hostPort: 4200,
   registryPort: 5020,
+  gatewayClassName: 'nginx',
+  gatewayHostPort: 4280,
+  gatewayNodePort: 30280,
   replicas: 1,
   strategy: 'Recreate',
   publish: 'none',
@@ -57,25 +67,45 @@ export const appConfig = {
 const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
 const envKey = /^[A-Z][A-Z0-9_]*$/
 
-if (!dnsLabel.test(appConfig.name) || appConfig.name.length > 40) {
-  throw new Error(`app name must be a DNS label of at most 40 characters, got ${appConfig.name}`)
-}
-for (const [label, port] of [
-  ['appPort', appConfig.appPort],
-  ['hostPort', appConfig.hostPort],
-  ['registryPort', appConfig.registryPort],
-] as const) {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`${label} is out of range: ${port}`)
+/** Throws on the first value the cluster or kind would reject. Runs when this module loads. */
+export function validateAppConfig(config: AppConfig): void {
+  if (!dnsLabel.test(config.name) || config.name.length > 40) {
+    throw new Error(`app name must be a DNS label of at most 40 characters, got ${config.name}`)
+  }
+  if (!dnsLabel.test(config.gatewayClassName) || config.gatewayClassName.length > 63) {
+    throw new Error(`gatewayClassName must be a DNS label, got ${config.gatewayClassName}`)
+  }
+  for (const [label, port] of [
+    ['appPort', config.appPort],
+    ['hostPort', config.hostPort],
+    ['registryPort', config.registryPort],
+    ['gatewayHostPort', config.gatewayHostPort],
+  ] as const) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`${label} is out of range: ${port}`)
+    }
+  }
+  for (const [label, port] of [
+    ['nodePort', config.nodePort],
+    ['gatewayNodePort', config.gatewayNodePort],
+  ] as const) {
+    if (!Number.isInteger(port) || port < 30000 || port > 32767) {
+      throw new Error(`${label} must be 30000-32767, got ${port}`)
+    }
+  }
+  if (new Set([config.hostPort, config.registryPort, config.gatewayHostPort]).size !== 3) {
+    throw new Error('hostPort, registryPort, and gatewayHostPort must differ')
+  }
+  if (config.nodePort === config.gatewayNodePort) {
+    throw new Error('nodePort and gatewayNodePort must differ')
+  }
+  if (config.replicas < 1) throw new Error('replicas must be at least 1')
+  if (new Set(config.secretKeys).size !== config.secretKeys.length) {
+    throw new Error('secretKeys contains a duplicate')
+  }
+  for (const key of config.secretKeys) {
+    if (!envKey.test(key)) throw new Error(`secret key is not an env var name: ${key}`)
   }
 }
-if (!Number.isInteger(appConfig.nodePort) || appConfig.nodePort < 30000 || appConfig.nodePort > 32767) {
-  throw new Error(`nodePort must be 30000-32767, got ${appConfig.nodePort}`)
-}
-if (appConfig.replicas < 1) throw new Error('replicas must be at least 1')
-if (new Set(appConfig.secretKeys).size !== appConfig.secretKeys.length) {
-  throw new Error('secretKeys contains a duplicate')
-}
-for (const key of appConfig.secretKeys) {
-  if (!envKey.test(key)) throw new Error(`secret key is not an env var name: ${key}`)
-}
+
+validateAppConfig(appConfig)

@@ -8,8 +8,10 @@ import { resolveProdKubeConfig } from './prod-cluster.ts'
 
 /**
  * `live` (every stage other than `prod`) is a kind cluster on this machine,
- * one per app, registry included. The host port is bound to loopback; the
- * public path is the tunnel, when one is configured.
+ * one per app, registry included. Two host ports are bound to loopback: the
+ * app's NodePort and the NGINX Gateway Fabric data plane's pinned node port
+ * (`scripts/install-nginx-gateway.sh live`). The public path is the tunnel,
+ * when one is configured.
  *
  * `prod` does not create a cluster. It describes the kube context of one
  * shared kind cluster (default `kind-prod`) and a registry that cluster can
@@ -45,6 +47,12 @@ export const provideCluster = (config: AppConfig) =>
             {
               containerPort: config.nodePort,
               hostPort: config.hostPort,
+              listenAddress: '127.0.0.1',
+              protocol: 'TCP',
+            },
+            {
+              containerPort: config.gatewayNodePort,
+              hostPort: config.gatewayHostPort,
               listenAddress: '127.0.0.1',
               protocol: 'TCP',
             },
