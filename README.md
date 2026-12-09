@@ -176,6 +176,59 @@ The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
 editing the stack does not rebuild the image.
 
+## Recovering from a bad image
+
+`RollingUpdate` here is always `maxUnavailable: 0` and `maxSurge: 1`
+(`rollout()` in `infra/workload.ts`, tested in `infra/workload.test.ts`). The
+Deployment starts one new pod and removes an old one only after the new pod
+passes `/readyz`. A bad image never gets Ready, so the rollout stalls there and
+the old pods keep serving:
+
+```sh
+kubectl --context kind-kind-app -n kind-app rollout status deployment/kind-app --timeout=60s
+# Waiting for deployment "kind-app" rollout to finish: 1 old replicas are pending termination...
+kubectl --context kind-kind-app -n kind-app get pods   # old pod 1/1 Running, new pod 0/1
+```
+
+Undo it on the serving Deployment, which is named after the app:
+
+```sh
+kubectl --context <ctx> -n <ns> rollout undo deployment/<app>
+kubectl --context <ctx> -n <ns> rollout status deployment/<app>
+```
+
+Not on `deployment/<app>-image`. That one is the image publisher, scaled to
+zero, and it serves nothing, so undoing it changes no running pod. CI does not
+roll anything back either. On `prod`, `<ctx>` is `kind-prod` (or
+`kind-<PROD_KIND_CLUSTER>`). The undo is a kubectl change that Alchemy does
+not know about, so fix or revert the code before the next `pnpm infra:up` or
+`pnpm infra:prod`.
+
+Single-writer apps (in-memory rooms, one SQLite file) stay on `Recreate`. A
+rolling update would run the old and new pod side by side, two writers on the
+same state. `Recreate` stops the old pod first, so a bad image means downtime
+until the undo, not a stalled rollout with the old pod still serving.
+
+## CI image
+
+Each push to the default branch runs the `image` job in
+`.github/workflows/ci.yml` after the tests pass. It builds `Dockerfile` for
+`linux/amd64` and `linux/arm64` and pushes one tag,
+`ghcr.io/<owner>/kind-app:<full commit sha>`, with no `latest`. The name is
+`APP_NAME` from `scripts/app.env`, so `pnpm init:app -- --name` renames the
+image too, and the owner is lowercased. Pull requests do not build or push.
+
+```sh
+docker buildx imagetools inspect ghcr.io/<owner>/kind-app:<sha>   # both platforms
+```
+
+The first push creates the package under the owner's GitHub Packages. Its
+visibility (public or private) is set in that package's settings on GitHub,
+not in this repo. A cluster can pull a public package with no credentials. A
+private package needs an `imagePullSecret` for `ghcr.io` in the app namespace
+before a cluster can pull it. The kind deploy does not use this image yet; it
+still builds its own.
+
 ## Shared prod cluster
 
 Stage `prod` deploys this app into its own namespace on one long-lived kind
