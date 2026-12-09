@@ -150,6 +150,26 @@ The image is hashed from the Docker build context. `.dockerignore` leaves out
 `node_modules`, `dist`, `.alchemy`, `infra`, `scripts`, tests, and markdown, so
 editing the stack does not rebuild the image.
 
+## CI image
+
+Each push to the default branch runs the `image` job in
+`.github/workflows/ci.yml` after the tests pass. It builds `Dockerfile` for
+`linux/amd64` and `linux/arm64` and pushes one tag,
+`ghcr.io/<owner>/kind-app:<full commit sha>`, with no `latest`. The name is
+`APP_NAME` from `scripts/app.env`, so `pnpm init:app -- --name` renames the
+image too, and the owner is lowercased. Pull requests do not build or push.
+
+```sh
+docker buildx imagetools inspect ghcr.io/<owner>/kind-app:<sha>   # both platforms
+```
+
+The first push creates the package under the owner's GitHub Packages. Its
+visibility (public or private) is set in that package's settings on GitHub,
+not in this repo. A cluster can pull a public package with no credentials. A
+private package needs an `imagePullSecret` for `ghcr.io` in the app namespace
+before a cluster can pull it. The kind deploy does not use this image yet; it
+still builds its own.
+
 ## Shared prod cluster
 
 Stage `prod` deploys this app into its own namespace on one long-lived kind
