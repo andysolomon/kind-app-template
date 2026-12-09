@@ -23,6 +23,11 @@ export const POSTGRES_DATABASE = 'appdb'
 export const POSTGRES_OWNER = 'appuser'
 /** CNPG names the owner's credentials Secret `<cluster>-app`. */
 export const POSTGRES_APP_SECRET = `${POSTGRES_CLUSTER_NAME}-app`
+/** The keys CNPG writes in that Secret for the owner's login. */
+export const POSTGRES_APP_SECRET_KEYS = { user: 'username', password: 'password' } as const
+/** CNPG's read-write Service `<cluster>-rw`, which always points at the primary. */
+export const POSTGRES_RW_SERVICE = `${POSTGRES_CLUSTER_NAME}-rw`
+export const POSTGRES_PORT = 5432
 
 export type PostgresClusterManifest<Namespace> = {
   readonly apiVersion: 'postgresql.cnpg.io/v1'

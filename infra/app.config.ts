@@ -19,6 +19,12 @@
  * (infra/postgres.ts) in the app namespace. Install the operator on that
  * stage's cluster first with `scripts/install-cnpg.sh live|prod`.
  *
+ * `database`: when true, the serving container gets DB_HOST, DB_PORT and
+ * DB_NAME, and DB_USER and DB_PASSWORD from the operator's Secret
+ * `postgres-app` (infra/workload.ts). It needs `postgres: true`, because that
+ * Cluster is what creates the Secret and Service `postgres-rw`. The server
+ * only receives the settings; nothing connects yet.
+ *
  * `deploy` (every stage):
  *   "alchemy" — the stack applies everything, as it always has
  *   "argocd"  — the serving Deployment, Gateway, HTTPRoute, HPA and PDB come
@@ -27,6 +33,8 @@
  *               Services, the tunnel, secrets and Postgres (infra/deploy-mode.ts).
  *               The stack never installs Argo CD (scripts/install-argocd.sh).
  */
+
+import { POSTGRES_APP_SECRET } from './postgres.ts'
 
 export type PublishMode = 'none' | 'quick' | 'named'
 export type RolloutStrategy = 'Recreate' | 'RollingUpdate'
@@ -47,6 +55,7 @@ export interface AppConfig {
   readonly strategy: RolloutStrategy
   readonly publish: PublishMode
   readonly postgres: boolean
+  readonly database: boolean
   readonly deploy: DeployMode
   readonly env: Readonly<Record<string, string>>
   readonly secretKeys: readonly string[]
@@ -70,6 +79,7 @@ export const appConfig = {
   strategy: 'Recreate',
   publish: 'none',
   postgres: false,
+  database: false,
   deploy: 'alchemy',
   env: {
     APP_NAME: 'kind-app',
@@ -81,6 +91,9 @@ export const appConfig = {
     limits: { memory: '256Mi' },
   },
 } satisfies AppConfig
+
+/** What the serving container gets with `database: true` (infra/workload.ts). */
+export const DATABASE_ENV_KEYS = ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD'] as const
 
 const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
 const envKey = /^[A-Z][A-Z0-9_]*$/
@@ -120,6 +133,19 @@ export function validateAppConfig(config: AppConfig): void {
   if (config.replicas < 1) throw new Error('replicas must be at least 1')
   if (typeof config.postgres !== 'boolean') {
     throw new Error(`postgres must be true or false, got ${String(config.postgres)}`)
+  }
+  if (typeof config.database !== 'boolean') {
+    throw new Error(`database must be true or false, got ${String(config.database)}`)
+  }
+  if (config.database && !config.postgres) {
+    throw new Error(`database: true needs postgres: true (the CNPG Cluster writes Secret ${POSTGRES_APP_SECRET})`)
+  }
+  if (config.database) {
+    for (const key of DATABASE_ENV_KEYS) {
+      if (key in config.env || config.secretKeys.includes(key)) {
+        throw new Error(`${key} is set by database: true; remove it from env and secretKeys`)
+      }
+    }
   }
   if (!DEPLOY_MODES.includes(config.deploy)) {
     throw new Error(`deploy must be ${DEPLOY_MODES.join(' or ')}, got ${String(config.deploy)}`)

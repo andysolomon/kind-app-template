@@ -18,7 +18,23 @@ export interface Config {
   readonly host: string
   readonly port: number
   readonly drainMs: number
+  /** Present only when the Deployment sets DB_* (`database: true` in infra/app.config.ts). */
+  readonly database?: DatabaseSettings
 }
+
+/**
+ * Where the app's Postgres is and how to log in. Nothing connects to it yet.
+ * Keep `password` out of logs, errors and status output.
+ */
+export interface DatabaseSettings {
+  readonly host: string
+  readonly port: number
+  readonly name: string
+  readonly user: string
+  readonly password: string
+}
+
+const DATABASE_KEYS = ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD'] as const
 
 /**
  * Read the process environment. Empty strings count as unset, which is what
@@ -30,12 +46,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (value !== undefined && value !== '') present.set(key, value)
   }
 
+  const database = readDatabase(present)
   return {
     appName: readName(present.get('APP_NAME') ?? defaultAppName),
     version: readVersion(present.get('APP_VERSION') ?? defaultAppVersion),
     host: readHost(present.get('HOST') ?? '0.0.0.0'),
     port: readPort(present.get('PORT') ?? String(DEFAULT_PORT)),
     drainMs: readDrain(present.get('SHUTDOWN_DRAIN_MS') ?? String(DEFAULT_DRAIN_MS)),
+    ...(database === undefined ? {} : { database }),
+  }
+}
+
+/** All five DB_* keys, or none. Errors name keys, never values. */
+function readDatabase(present: ReadonlyMap<string, string>): DatabaseSettings | undefined {
+  const missing = DATABASE_KEYS.filter((key) => !present.has(key))
+  if (missing.length === DATABASE_KEYS.length) return undefined
+  if (missing.length > 0) throw new ConfigError(`database settings are incomplete, missing ${missing.join(', ')}`)
+  const port = present.get('DB_PORT') ?? ''
+  if (!/^[0-9]+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+    throw new ConfigError(`DB_PORT must be an integer between 1 and 65535, got ${port}`)
+  }
+  return {
+    host: present.get('DB_HOST') ?? '',
+    port: Number(port),
+    name: present.get('DB_NAME') ?? '',
+    user: present.get('DB_USER') ?? '',
+    password: present.get('DB_PASSWORD') ?? '',
   }
 }
 

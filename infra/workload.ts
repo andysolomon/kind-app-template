@@ -4,6 +4,13 @@ import type { AppConfig, RolloutStrategy } from './app.config.ts'
 import { isAutoscaled } from './autoscale.ts'
 import type { AppCluster } from './cluster.ts'
 import type { ImageSource } from './image-source.ts'
+import {
+  POSTGRES_APP_SECRET,
+  POSTGRES_APP_SECRET_KEYS,
+  POSTGRES_DATABASE,
+  POSTGRES_PORT,
+  POSTGRES_RW_SERVICE,
+} from './postgres.ts'
 import type { ResolvedSecrets } from './secrets.ts'
 import type { StageProfile } from './stage-profile.ts'
 
@@ -225,13 +232,37 @@ export function rollout({ strategy }: { readonly strategy: RolloutStrategy }): R
   return { type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
 }
 
-function containerEnv(config: AppConfig): Array<{ name: string; value: string }> {
+export type EnvVar =
+  | { readonly name: string; readonly value: string }
+  | {
+      readonly name: string
+      readonly valueFrom: { readonly secretKeyRef: { readonly name: string; readonly key: string } }
+    }
+
+/**
+ * The serving container's `env`. With `database: true` it adds the endpoint of
+ * the CNPG Cluster in the same namespace (infra/postgres.ts) and the owner's
+ * login from the operator's Secret, by reference: the password never appears
+ * in the manifest, in infra/argocd/, or in Alchemy state. Without it, nothing
+ * about the database is added, so the default manifest is unchanged.
+ */
+export function containerEnv(config: Pick<AppConfig, 'appPort' | 'env' | 'database'>): EnvVar[] {
   const values = new Map<string, string>([
     ['HOST', '0.0.0.0'],
     ['PORT', String(config.appPort)],
     ...Object.entries(config.env),
   ])
-  return [...values].map(([name, value]) => ({ name, value }))
+  const env: EnvVar[] = [...values].map(([name, value]) => ({ name, value }))
+  if (!config.database) return env
+  const fromSecret = (key: string) => ({ secretKeyRef: { name: POSTGRES_APP_SECRET, key } })
+  return [
+    ...env,
+    { name: 'DB_HOST', value: POSTGRES_RW_SERVICE },
+    { name: 'DB_PORT', value: String(POSTGRES_PORT) },
+    { name: 'DB_NAME', value: POSTGRES_DATABASE },
+    { name: 'DB_USER', valueFrom: fromSecret(POSTGRES_APP_SECRET_KEYS.user) },
+    { name: 'DB_PASSWORD', valueFrom: fromSecret(POSTGRES_APP_SECRET_KEYS.password) },
+  ]
 }
 
 function probe(
